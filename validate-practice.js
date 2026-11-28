@@ -118,3 +118,60 @@ for (const level of levels) {
 assert.equal(AG.nextLevel(), null);
 console.log('Practice checks passed: ' + missions + ' guided missions, ' + guided + ' commands, ' + frames +
   ' scene frames, ' + AG.sochCases.length + ' cases solved three times. New MCQs: 0 length flags; ' + longest + '/30 longest.');
+
+// The terminal catches tick exceptions and can still finish with a stale pager.
+// Surface those exceptions and any thrown by the report-card timer.
+sb.console.error = (label, error) => { throw error || new Error(label); };
+sb.setTimeout = callback => { callback(); return 0; };
+
+function checkOncallPager(stage, undoHeartbeat = false) {
+  const arena = mkNode('div');
+  let completions = 0;
+  AG.renderers.oncall(stage, arena, () => completions++);
+  const { mission, INC } = arena._oncall;
+  const pager = arena.querySelector('.oc-pager');
+  const terminal = arena.querySelector('.terminal');
+  const input = terminal.querySelector('input');
+  const output = terminal.querySelector('.term-out');
+  const alertsSeen = new Set();
+  const firing = i => pager.innerHTML.includes('[FIRING] ' + INC[i].sev + ' ' + INC[i].id + '</b>');
+  function enter(command) {
+    const before = output.children.length;
+    input.value = command;
+    input.fire('keydown', { key: 'Enter', preventDefault() {} });
+    const error = output.children.slice(before).find(row => row._cls.has('t-err'));
+    assert.ok(!error, stage.shift + ' · ' + command + ' · ' + error?.textContent);
+    INC.forEach((_, i) => { if (firing(i)) alertsSeen.add(i); });
+  }
+  assert.ok(firing(0), stage.shift + ' should open on alert 1');
+  alertsSeen.add(0);
+  let reopened = false;
+  for (const command of mission.solution) {
+    enter(command);
+    if (undoHeartbeat && !reopened && firing(1)) {
+      const repair = mission.solution.find(c => c.startsWith('aws cloudwatch put-metric-alarm --alarm-name checkout-heartbeat '));
+      // A healthy heartbeat emits 1. Raising the threshold to 2 breaks the repair.
+      enter(repair.replace('--threshold 1 ', '--threshold 2 '));
+      assert.ok(firing(0), 'Undo during alert 2 should reopen the heartbeat alert');
+      assert.ok(!pager.innerHTML.includes('✅ ' + INC[0].id), 'Reopened alert still marked resolved');
+      enter(repair);
+      assert.ok(firing(0), 'The second repair still needs verification');
+      enter('aws cloudwatch describe-alarms --alarm-names checkout-heartbeat');
+      assert.ok(firing(1), 'Verifying the second repair should restore alert 2');
+      reopened = true;
+    }
+  }
+  assert.equal(reopened, undoHeartbeat);
+  assert.deepEqual([...alertsSeen], Array.from(INC.keys()), stage.shift);
+  assert.match(pager.innerHTML, /Shift handover/, stage.shift);
+  assert.equal(arena.querySelectorAll('.oc-card').length, 1, stage.shift);
+  assert.equal(completions, 0);
+  arena.querySelector('.oc-next').click();
+  assert.equal(completions, 1, stage.shift);
+}
+
+const pagerStages = levels.flatMap(l => l.stages).filter(s => s.type === 'oncall');
+const reviewedShifts = ['invoice-fanout', 'blind-alarms', 'recs-down', 'bill-shock', 'dr-drill'];
+for (const shift of reviewedShifts) checkOncallPager(pagerStages.find(s => s.shift === shift));
+checkOncallPager(pagerStages.find(s => s.shift === 'blind-alarms'), true);
+console.log('On-call pager checks passed: 5 full shifts and 1 heartbeat undo, repair and handover.');

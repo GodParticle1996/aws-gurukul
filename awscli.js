@@ -342,6 +342,7 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
   });
 
   function print(kind, text) {
+    if (kind === 'ok' && stage.oncall) sim.readOutput = text;
     if (kind === 'err') commandError = String(text);
     const div = AG.el('div', 't-' + kind);
     div.textContent = text;
@@ -625,6 +626,7 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
     sim.history.push(norm);
     // simulator ka koi bhi crash mission ko freeze na kare — error dikhao aur chalte raho
     commandError = '';
+    sim.readOutput = '';
     try { exec(raw.trim()); }
     catch (e) {
       console.error('awscli sim error:', e);
@@ -633,7 +635,7 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
     // on-call shift ki ghadi: har command = 1 minute (UI wale 'hint'/'clear' nahi gine jaate)
     if (typeof stage.onTick === 'function' && !['hint', 'clear'].includes(norm)) {
       const before = commandError;
-      try { stage.onTick(sim, print); }
+      try { stage.onTick(sim, print, !commandError); }
       catch (e) { console.error('oncall tick error:', e); print('sys', 'on-call ghadi error: ' + e.message); }
       commandError = before;
     }
@@ -650,8 +652,13 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
 
   function exec(norm) {
     // mission-scripted overrides pehle
+    const args = stage.checkedReads ? tokenize(norm).toks : null;
+    if (stage.checkedReads && !args) return print('err', 'Command ki quotes band karo.');
+    if (args) sim.readCommand = args.join(' ');
     for (const r of sim.responses) {
-      const m = norm.match(r.re);
+      const m = (args ? args.join(' ') : norm).match(r.re);
+      if (m && args) m.args = args;
+      if (m && r.when && !r.when(sim, m)) continue;
       if (m) {
         if (r.mutate) r.mutate(sim, m);
         const text = typeof r.out === 'function' ? r.out(sim, m) : r.out;
@@ -1063,6 +1070,10 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
     // New service handlers share an explicit, bounded JMESPath subset. Unsupported
     // expressions fail visibly; --query is never silently ignored in these handlers.
     function resultJson(value, onDisplay) {
+      if (stage.checkedReads && ((service === 'kms' && op === 'put-key-policy') || (service === 'cloudwatch' && op === 'put-metric-alarm'))) {
+        print('ok', '');
+        return true;
+      }
       function display(text) {
         print('ok', text);
         if (typeof onDisplay === 'function') onDisplay(text);
@@ -1821,8 +1832,12 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
           if (fIdx > -1) nameFilter = toks[fIdx].split('Values=')[1].replace(/,.*$/, '');
           const filtered = insts.filter(i => (!iidFilter || i.id === iidFilter) && (!nameFilter || i.name === nameFilter));
           if (!filtered.length) return print('ok', '{\n    "Reservations": []\n}');
-          print('ok', filtered.map(i =>
-            `{ "InstanceId": "${i.id}", "State": { "Name": "${i.state}" }, "InstanceType": "${i.type}", "PublicIpAddress": ${i.publicIp ? `"${i.publicIp}"` : 'null'}, "PrivateIpAddress": "${i.privateIp}", "SubnetId": "${i.subnetId || 'subnet-0a1b2c3d'}", "VpcId": "${i.vpcId || 'vpc-0a1b2c3d'}", "SecurityGroups": [${(i.sgIds || []).map(g => `{ "GroupId": "${g}" }`).join(', ')}], "MetadataOptions": { "HttpTokens": "${i.imds || 'optional'}" }, "BlockDeviceMappings": [${list('volumes').filter(v => v.attachedTo === i.id).map(v => `{ "DeviceName": "${v.device || '/dev/xvda'}", "Ebs": { "VolumeId": "${v.id}", "DeleteOnTermination": ${v.deleteOnTermination ? 'true' : 'false'} } }`).join(', ')}], "Tags": ${sim.account.pixBill ? ec2Tags(i.tags || {}) : i.name ? `[{ "Key": "Name", "Value": "${i.name}" }]` : '[]'}, "Placement": { "AvailabilityZone": "${i.az}" } }`).join('\n'));
+          const instanceRows = filtered.map(i =>
+            `{ "InstanceId": "${i.id}", "State": { "Name": "${i.state}" }, "InstanceType": "${i.type}", "PublicIpAddress": ${i.publicIp ? `"${i.publicIp}"` : 'null'}, "PrivateIpAddress": "${i.privateIp}", "SubnetId": "${i.subnetId || 'subnet-0a1b2c3d'}", "VpcId": "${i.vpcId || 'vpc-0a1b2c3d'}", "SecurityGroups": [${(i.sgIds || []).map(g => `{ "GroupId": "${g}" }`).join(', ')}], "MetadataOptions": { "HttpTokens": "${i.imds || 'optional'}" }, "BlockDeviceMappings": [${list('volumes').filter(v => v.attachedTo === i.id).map(v => `{ "DeviceName": "${v.device || '/dev/xvda'}", "Ebs": { "VolumeId": "${v.id}", "DeleteOnTermination": ${v.deleteOnTermination ? 'true' : 'false'} } }`).join(', ')}], "Tags": ${sim.account.pixBill ? ec2Tags(i.tags || {}) : i.name ? `[{ "Key": "Name", "Value": "${i.name}" }]` : '[]'}, "Placement": { "AvailabilityZone": "${i.az}" } }`);
+          if (filtered.every(i => i.reservationId)) return resultJson({ Reservations: filtered.map((i, n) => ({
+            ReservationId: i.reservationId, OwnerId: sim.account.callerIdentity.Account, Groups: [], Instances: [JSON.parse(instanceRows[n])]
+          })) });
+          print('ok', instanceRows.join('\n'));
         } else if (op === 'describe-vpcs') {
           const vpcs = list('vpcs');
           if (!vpcs.length) return print('ok', '{\n    "Vpcs": []\n}');
@@ -2269,6 +2284,10 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
             if(!f||typeof f.content!=='string')throw Error(`Error parsing parameter --${n}: Unable to load paramfile; use ls/cat`);
             raw=f.content;
           }
+          if (n === 'environment' && /^Variables=\{[^{}]*\}$/.test(raw)) {
+            const pairs = raw.slice(11, -1).split(',').filter(Boolean).map(pair => pair.match(/^([^=]+)=(.*)$/));
+            if (pairs.every(Boolean)) return { Variables: Object.fromEntries(pairs.map(([, k, v]) => [k, v])) };
+          }
           try{return JSON.parse(raw);}catch(e){throw Error(`InvalidRequestContentException: --${n} must contain valid JSON`);}
         }
         const functions=()=>list('lambdas'),mappings=()=>list('eventSourceMappings');
@@ -2335,7 +2354,10 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
           }
           if(['put-function-event-invoke-config','get-function-event-invoke-config'].includes(op)) {
             const {fn,qualifier}=getFn(),key=qualifier||'$LATEST';selected(fn,qualifier);
-            if(op==='get-function-event-invoke-config'){const cfg=fn.asyncConfigs&&fn.asyncConfigs[key];if(!cfg)throw Error('ResourceNotFoundException: No async invoke configuration');return resultJson(clone(cfg));}
+            const configView = cfg => ({ FunctionArn: `arn:aws:lambda:${sim.account.region||'us-east-1'}:${sim.account.callerIdentity?.Account||'123456789012'}:function:${fn.name}:${key}`,
+              LastModified: fn.asyncModified?.[key] || sim.account.now, ...clone(cfg),
+              DestinationConfig: { OnSuccess: {}, OnFailure: {}, ...clone(cfg.DestinationConfig || {}) } });
+            if(op==='get-function-event-invoke-config'){const cfg=fn.asyncConfigs&&fn.asyncConfigs[key];if(!cfg)throw Error('ResourceNotFoundException: No async invoke configuration');return resultJson(configView(cfg));}
             const cfg={};
             if(flag('maximum-retry-attempts')!==null)cfg.MaximumRetryAttempts=numeric('maximum-retry-attempts',0,2);
             if(flag('maximum-event-age-in-seconds')!==null)cfg.MaximumEventAgeInSeconds=numeric('maximum-event-age-in-seconds',60,21600);
@@ -2350,7 +2372,7 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
               cfg.DestinationConfig=clone(d);
             }
             if(!Object.keys(cfg).length)throw Error('InvalidParameterValueException: Provide async invocation settings');
-            (fn.asyncConfigs||(fn.asyncConfigs={}))[key]=cfg;return resultJson(clone(cfg));
+            (fn.asyncConfigs||(fn.asyncConfigs={}))[key]=cfg;(fn.asyncModified||(fn.asyncModified={}))[key]=sim.account.now;return resultJson(configView(cfg));
           }
           if(op==='create-event-source-mapping') {
             const {fn}=getFn(),arn=required('event-source-arn'),batch=flag('batch-size')===null?10:numeric('batch-size',1,10000),types=flags('function-response-types');

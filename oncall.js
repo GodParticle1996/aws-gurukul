@@ -37,17 +37,31 @@ AG.oncall = (function () {
   const fireLine = (sh, inc) => `📟 ${hhmm(sh)}  [FIRING] ${inc.sev} ${inc.id} — ${inc.text}`;
 
   /* ---------- controller: har command = 1 minute ---------- */
-  function tick(def, sim, print, onUpdate) {
+  function tick(def, sim, print, onUpdate, succeeded) {
     const a = sim.account, sh = a.shift, INC = def.INC;
     if (!sh || sh.over) return;
     sh.clock++;
     def.reconcile(a, sim, sh.clock);
+    // A later command can undo a repair. Reopen its visible checklist step.
+    const lost = INC.findIndex((step, i) => i < sh.inc && step.retain && !step.fixed(a, sim));
+    if (lost >= 0) {
+      sh.inc = lost;
+      for (let i = lost; i < INC.length; i++) sh.incs[i] = { fired: i === lost ? sh.clock : null };
+      print('page', fireLine(sh, INC[lost]));
+    }
     const k = sh.inc, cur = sh.incs[k], inc = INC[k];
     const ok = !!inc.fixed(a, sim);
     if (cur.fixedAt == null && ok) { cur.fixedAt = sh.clock; cur.fixedIdx = sim.history.length; }
     // pakka karne se pehle haalat phir bigad gayi (jaise fix wapas le liya) → "theek" ka nishaan hatao
     if (cur.fixedAt != null && !cur.verified && !ok) { cur.fixedAt = null; cur.nudged = false; }
-    if (cur.fixedAt != null && !cur.verified && sim.history.slice(cur.fixedIdx).some(h => inc.verify.test(h))) cur.verified = true;
+    if (cur.fixedAt != null && !cur.verified) {
+      if (!inc.read) cur.verified = sim.history.slice(cur.fixedIdx).some(h => inc.verify.test(h));
+      else if (sim.history.length > cur.fixedIdx && succeeded !== false && inc.verify.test(sim.readCommand)) {
+        let data;
+        try { data = JSON.parse(sim.readOutput); } catch { /* Verification needs the returned resource. */ }
+        cur.verified = !!inc.read(data, sim.readCommand, a);
+      }
+    }
     if (cur.fixedAt != null && cur.verified) {
       cur.resolved = sh.clock;
       cur.hints = (sim.hintPos || {})['i' + k] || 0;
@@ -86,10 +100,10 @@ AG.oncall = (function () {
     const T = INC.map((inc, i) => ({ text: `📟 ${i + 1}. <b>${inc.id}</b> — theek karo, phir pakka karo`,
       check: s => !!s.account.shift.incs[i].resolved }));
     return Object.assign({ hints: INC[0].hints, placeholder: 'cat runbook.md' }, b, {
-      type: 'terminal', oncall: true, shift: def.id, account, tasks: T,
+      type: 'terminal', oncall: true, checkedReads: INC.some(i => i.read), shift: def.id, account, tasks: T,
       success: s => T.every(t => t.check(s)),
       bootLines: [['page', fireLine(account.shift, INC[0])]],
-      onTick: (sim, print) => tick(def, sim, print, onUpdate),
+      onTick: (sim, print, succeeded) => tick(def, sim, print, onUpdate, succeeded),
       onReset: sim => { if (onUpdate) onUpdate(sim.account.shift); },
       hintsFor: sim => ({ key: 'i' + sim.account.shift.inc, list: INC[sim.account.shift.inc].hints }),
     });
@@ -161,26 +175,32 @@ AG.oncall = (function () {
   const OPS = { LessThanThreshold: 'less than', GreaterThanThreshold: 'greater than', LessThanOrEqualToThreshold: 'less than or equal to', GreaterThanOrEqualToThreshold: 'greater than or equal to' };
   const stamp = t => { const d = new Date(t), p = n => String(n).padStart(2, '0'); return `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)}/${String(d.getUTCFullYear()).slice(2)} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:00`; };
   const dims = x => JSON.stringify((x || []).map(d => [d.Name, d.Value]).sort());
+  AG.oncall.alarmRead = (data, cmd, name) => {
+    if (!data?.MetricAlarms || !/^aws cloudwatch describe-alarms(?:\s|$)/.test(cmd)) return false;
+    if (data.MetricAlarms.some(row => row.AlarmName === name)) return true;
+    return /^aws cloudwatch describe-alarms --state-value ALARM$/.test(cmd);
+  };
   AG.oncall.point = (iso, v) => ({ Timestamp: iso, SampleCount: 1, Average: v, Minimum: v, Maximum: v, Sum: v });
   function view(a, al, region, account) {
     const d = al.definition, snap = AG.capacityAlarmSnapshot(a, al);
-    const series = (a.capacityMetrics || []).find(x => x.namespace === d.Namespace && x.metric === d.MetricName && dims(x.dimensions) === dims(d.Dimensions));
+    const series = (a.capacityMetrics || []).find(x => (!x.region || x.region === (al.region || a.region)) && x.namespace === d.Namespace && x.metric === d.MetricName && dims(x.dimensions) === dims(d.Dimensions));
     const p = series && series.points[series.points.length - 1], stat = d.ExtendedStatistic || d.Statistic, v = p && p[stat];
     const not = snap.state === 'ALARM' ? '' : 'not ';
-    const reason = v == null ? snap.reason : `Threshold Crossed: 1 out of the last 1 datapoints [${Number(v).toFixed(1)} (${stamp(p.Timestamp)})] was ${not}${OPS[d.ComparisonOperator]} the threshold (${Number(d.Threshold).toFixed(1)}) (minimum 1 datapoint for ${snap.state === 'ALARM' ? 'OK -> ALARM' : 'ALARM -> OK'} transition).`;
+    const reason = v == null || !snap.points?.length || snap.points.at(-1).Timestamp !== p.Timestamp || d.EvaluationPeriods !== 1 || snap.source !== 'fixture-metrics' ? snap.reason : `Threshold Crossed: 1 out of the last 1 datapoints [${Number(v).toFixed(1)} (${stamp(p.Timestamp)})] was ${not}${OPS[d.ComparisonOperator]} the threshold (${Number(d.Threshold).toFixed(1)}) (minimum 1 datapoint for ${snap.state === 'ALARM' ? 'OK -> ALARM' : 'ALARM -> OK'} transition).`;
     // asli DescribeAlarms ka kram; jis shift ne actions nahi likhe uske alarm on-call pager topic ko jaate hain
     return { AlarmName: al.name, AlarmArn: `arn:aws:cloudwatch:${al.region || region}:${account}:alarm:${al.name}`,
       ActionsEnabled: d.ActionsEnabled !== false, OKActions: d.OKActions || [], AlarmActions: d.AlarmActions || [`arn:aws:sns:${region}:${account}:oncall-pager`], InsufficientDataActions: [],
       StateValue: snap.state, StateReason: reason,
-      MetricName: d.MetricName, Namespace: d.Namespace, [d.ExtendedStatistic ? 'ExtendedStatistic' : 'Statistic']: stat, Dimensions: d.Dimensions,
+      MetricName: d.MetricName, Namespace: d.Namespace, [d.ExtendedStatistic ? 'ExtendedStatistic' : 'Statistic']: stat, Dimensions: d.Dimensions, ...(d.Unit ? { Unit: d.Unit } : {}),
+      ...(d.EvaluateLowSampleCountPercentile ? { EvaluateLowSampleCountPercentile: d.EvaluateLowSampleCountPercentile } : {}),
       Period: d.Period, EvaluationPeriods: d.EvaluationPeriods, DatapointsToAlarm: d.DatapointsToAlarm || d.EvaluationPeriods, Threshold: d.Threshold,
       ComparisonOperator: d.ComparisonOperator, TreatMissingData: d.TreatMissingData || 'missing' };
   }
-  AG.oncall.alarmsResponse = (region, account) => ({ re: /^aws cloudwatch describe-alarms\b/, out: (sim, m) => {
+  AG.oncall.alarmsResponse = (region, account) => ({ re: /^aws cloudwatch describe-alarms(?:\s|$)/, out: (sim, m) => {
     const cmd = m.input, flag = n => (cmd.match(new RegExp('--' + n + '\\s+(\\S+)')) || [])[1];
     const names = (cmd.match(/--alarm-names\s+(.+?)(?=\s--|$)/) || [, ''])[1].split(/\s+/).filter(Boolean), prefix = flag('alarm-name-prefix'), state = flag('state-value');
     const reg = flag('region') || sim.account.region;   // account.alarmRegions ho toh alarms apne Region mein hi dikhte
-    const rows = (sim.account.alarms || []).filter(al => (!sim.account.alarmRegions || (al.region || sim.account.region) === reg) && (!names.length || names.includes(al.name)) && (!prefix || al.name.startsWith(prefix)))
+    const rows = (sim.account.alarms || []).filter(al => ((al.region || sim.account.region) === reg) && (!names.length || names.includes(al.name)) && (!prefix || al.name.startsWith(prefix)))
       .map(al => view(sim.account, al, region, account)).filter(v => !state || v.StateValue === state);
     return JSON.stringify({ MetricAlarms: rows, CompositeAlarms: [] }, null, 4);
   } });

@@ -9,8 +9,8 @@
     const d=alarm.definition;
     if(!d)return {state:alarm.state||'INSUFFICIENT_DATA',source:'legacy-fixture',reason:'Existing training alarm metadata; no runtime health proof',points:[]};
     if(alarm.manual&&clock(account)<alarm.manual.until)return {state:alarm.manual.state,source:'manual-test',reason:alarm.manual.reason,points:[]};
-    const series=list(account.capacityMetrics).find(s=>s.namespace===d.Namespace&&s.metric===d.MetricName&&dims(s.dimensions)===dims(d.Dimensions)&&(!d.Unit||s.unit===d.Unit));
-    const n=d.EvaluationPeriods,m=d.DatapointsToAlarm||n,stat=d.ExtendedStatistic||d.Statistic,now=clock(account);
+    const series=list(account.capacityMetrics).find(s=>(!s.region||s.region===(alarm.region||account.region))&&s.namespace===d.Namespace&&s.metric===d.MetricName&&dims(s.dimensions)===dims(d.Dimensions)&&(!d.Unit||s.unit===d.Unit));
+    const n=d.EvaluationPeriods,m=d.DatapointsToAlarm||n,stat=d.ExtendedStatistic?'p'+Number(d.ExtendedStatistic.slice(1)):d.Statistic,now=clock(account);
     const points=list(series?.points).filter(p=>Number.isFinite(Date.parse(p.Timestamp))&&Date.parse(p.Timestamp)<=now&&Date.parse(p.Timestamp)>=now-n*d.Period*1000).sort((a,b)=>Date.parse(a.Timestamp)-Date.parse(b.Timestamp)).slice(-n);
     const observed=points.filter(p=>Number.isFinite(p[stat])),missing=n-observed.length;
     const result={seriesId:series?.seriesId,version:series?.version,points:copy(observed),stat,source:'fixture-metrics'};
@@ -41,7 +41,7 @@
     const dimensions=raw=>{if(Array.isArray(raw)&&raw.length===1&&typeof raw[0]==='string'&&(raw[0].startsWith('file://')||raw[0].trim().startsWith('[')))return dimensions(raw[0]);if(raw===undefined)return [];let d;if(typeof raw==='string'){if(raw.startsWith('file://')||raw.trim().startsWith('[')){try{d=JSON.parse(file(raw));}catch(e){throw Error('ValidationError: Dimensions needs a JSON array');}}else d=[raw];}else d=raw;if(Array.isArray(d)&&d.every(x=>typeof x==='string'))d=d.map(x=>Object.fromEntries(x.split(',').map(p=>{const i=p.indexOf('=');if(i<0)throw Error('ValidationError: dimension shorthand is Name=...,Value=...');return [p.slice(0,i),p.slice(i+1)];})));if(!Array.isArray(d)||d.length>30||d.some(x=>!object(x)||typeof x.Name!=='string'||!x.Name||typeof x.Value!=='string'||!x.Value||Object.keys(x).some(k=>!['Name','Value'].includes(k)))||new Set(d.map(x=>x.Name)).size!==d.length)throw Error('ValidationError: Dimensions needs up to30 distinct nonempty Name/Value pairs');return copy(d);};
     const statistic=s=>typeof s==='string'&&(['Average','Sum','Minimum','Maximum','SampleCount'].includes(s)||/^p\d+(?:\.\d+)?$/.test(s)&&Number(s.slice(1))<=100);
     const region=sim.account.region||'us-east-1',alarms=()=>rows('alarms');
-    const alarmView=a=>{const snap=AG.capacityAlarmSnapshot(sim.account,a),d=a.definition||{MetricName:a.metric,Namespace:a.namespace||'AWS/EC2',Threshold:a.threshold};return {AlarmName:a.name,AlarmArn:`arn:aws:cloudwatch:${region}:123456789012:alarm:${a.name}`,...copy(d),StateValue:snap.state,StateReason:snap.reason};};
+    const alarmView=a=>{const snap=AG.capacityAlarmSnapshot(sim.account,a),d=a.definition||{MetricName:a.metric,Namespace:a.namespace||'AWS/EC2',Threshold:a.threshold};return {AlarmName:a.name,AlarmArn:`arn:aws:cloudwatch:${a.region||region}:123456789012:alarm:${a.name}`,...copy(d),StateValue:snap.state,StateReason:snap.reason};};
     try{
       if(!Object.prototype.hasOwnProperty.call(specs[service],op))throw Error('Simulator '+service+' operation not modeled: '+op+'; no live metrics are collected');
       const allowed=specs[service][op].concat(['query','output','region','no-cli-pager!']),seen=new Set();
@@ -94,7 +94,7 @@
         const names=flags('alarm-names'),prefix=flag('alarm-name-prefix'),state=flag('state-value'),filterDims=flag('dimensions')===null?null:dimensions(flags('dimensions'));
         if(state&&!['ALARM','OK','INSUFFICIENT_DATA'].includes(state))throw Error('ValidationError: valid StateValue required');
         if(op==='describe-alarms-for-metric'){required('namespace');required('metric-name');}
-        const selected=alarms().filter(a=>(!names.length||names.includes(a.name))&&(!prefix||a.name.startsWith(prefix))&&(!state||AG.capacityAlarmSnapshot(sim.account,a).state===state)&&(op!=='describe-alarms-for-metric'||(a.definition?.Namespace||a.namespace)===required('namespace')&&(a.definition?.MetricName||a.metric)===required('metric-name')&&(!filterDims||dims(a.definition?.Dimensions)===dims(filterDims))));
+        const selected=alarms().filter(a=>(!sim.account.alarmRegions||(a.region||region)===cwRegion)&&(!names.length||names.includes(a.name))&&(!prefix||a.name.startsWith(prefix))&&(!state||AG.capacityAlarmSnapshot(sim.account,a).state===state)&&(op!=='describe-alarms-for-metric'||(a.definition?.Namespace||a.namespace)===required('namespace')&&(a.definition?.MetricName||a.metric)===required('metric-name')&&(!filterDims||dims(a.definition?.Dimensions)===dims(filterDims))));
         const views=selected.map(alarmView);if(resultJson({MetricAlarms:views})&&!flag('query')){const reads=sim.account.capacityAlarmReads||(sim.account.capacityAlarmReads=[]);for(const a of selected){const snap=AG.capacityAlarmSnapshot(sim.account,a);a.state=snap.state;reads.push({alarmId:a.alarmId,name:a.name,revision:a.revision||0,state:snap.state,source:snap.source,seriesId:snap.seriesId,version:snap.version,view:copy(a.definition||{})});}}return true;
       }
       if(['delete-alarms','enable-alarm-actions','disable-alarm-actions'].includes(op)){
@@ -106,8 +106,9 @@
       }
       if(op==='get-metric-statistics'){
         const namespace=required('namespace'),metric=required('metric-name'),ds=flag('dimensions')===null?[]:dimensions(flags('dimensions')),start=time(required('start-time'),'StartTime'),end=time(required('end-time'),'EndTime'),period=integer(required('period'),60,86400,'Period'),stats=[...flags('statistics'),...flags('extended-statistics')];
+        if(sim.stage?.checkedReads&&flags('statistics').length&&flags('extended-statistics').length)throw Error('ValidationError: request Statistics or ExtendedStatistics in separate calls');
         if(Date.parse(start)>=Date.parse(end)||!stats.length||stats.some(s=>!statistic(s))||flags('statistics').some(s=>s.startsWith('p'))||flags('extended-statistics').some(s=>!s.startsWith('p')))throw Error('ValidationError: StartTime<EndTime and supported Statistics/ExtendedStatistics required');
-        const series=list(sim.account.capacityMetrics).find(s=>s.namespace===namespace&&s.metric===metric&&dims(s.dimensions)===dims(ds)&&(!flag('unit')||s.unit===flag('unit')));
+        const series=list(sim.account.capacityMetrics).find(s=>(!s.region||s.region===cwRegion)&&s.namespace===namespace&&s.metric===metric&&dims(s.dimensions)===dims(ds)&&(!flag('unit')||s.unit===flag('unit')));
         if(series&&period!==(series.period||60))throw Error('Simulator scope: supplied aggregates have period '+(series.period||60)+' seconds; arbitrary resampling is not modeled');
         resultJson({Label:metric,Datapoints:list(series?.points).filter(p=>Date.parse(p.Timestamp)>=Date.parse(start)&&Date.parse(p.Timestamp)<Date.parse(end)).map(p=>({Timestamp:p.Timestamp,Unit:series.unit,...Object.fromEntries(stats.filter(s=>Number.isFinite(p[s])).map(s=>[s.startsWith('p')?'ExtendedStatistics':s,s.startsWith('p')?Object.fromEntries(stats.filter(k=>k.startsWith('p')&&Number.isFinite(p[k])).map(k=>[k,p[k]])):p[s]]))}))});print('sys','Provided course aggregates only; no live collection, arbitrary resampling or network queries. Requested period '+period+' seconds.');return true;
       }
