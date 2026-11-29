@@ -25,6 +25,8 @@
    Terminal hooks (awscli.js): stage.onTick(sim, print), stage.hintsFor(sim), stage.onReset(sim), stage.bootLines.
    AG.oncall.mission(onUpdate, shiftId) → poora terminal mission (validator / replay isi se chalte hain).
    ===================================================================== */
+const oncallPageStatus = cur => cur.readyOnArrival ? '[VERIFY]' : '[FIRING]';
+const oncallPageText = (cur, inc) => cur.readyOnArrival ? 'Config pehle hi theek hai. ' + inc.verifyText : inc.text;
 AG.oncall = (function () {
   const SHIFTS = {};
   const add = def => { SHIFTS[def.id] = def; return def; };
@@ -34,7 +36,7 @@ AG.oncall = (function () {
     const m = (sh.start == null ? 22 * 60 : sh.start) + (sh.clock || 0);
     return String(Math.floor(m / 60) % 24).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
   };
-  const fireLine = (sh, inc) => `📟 ${hhmm(sh)}  [FIRING] ${inc.sev} ${inc.id} — ${inc.text}`;
+  const fireLine = (sh, inc) => `📟 ${hhmm(sh)}  ${oncallPageStatus(sh.incs[sh.inc])} ${inc.sev} ${inc.id} — ${oncallPageText(sh.incs[sh.inc], inc)}`;
 
   /* ---------- controller: har command = 1 minute ---------- */
   function tick(def, sim, print, onUpdate, succeeded) {
@@ -51,6 +53,7 @@ AG.oncall = (function () {
     }
     const k = sh.inc, cur = sh.incs[k], inc = INC[k];
     const ok = !!inc.fixed(a, sim);
+    if (!ok) cur.readyOnArrival = false;
     if (cur.fixedAt == null && ok) { cur.fixedAt = sh.clock; cur.fixedIdx = sim.history.length; }
     // pakka karne se pehle haalat phir bigad gayi (jaise fix wapas le liya) → "theek" ka nishaan hatao
     if (cur.fixedAt != null && !cur.verified && !ok) { cur.fixedAt = null; cur.nudged = false; }
@@ -59,7 +62,7 @@ AG.oncall = (function () {
       else if (sim.history.length > cur.fixedIdx && succeeded !== false && inc.verify.test(sim.readCommand)) {
         let data;
         try { data = JSON.parse(sim.readOutput); } catch { /* Verification needs the returned resource. */ }
-        cur.verified = !!inc.read(data, sim.readCommand, a);
+        cur.verified = !!inc.read(data, sim.readCommand, a, sim);
       }
     }
     if (cur.fixedAt != null && cur.verified) {
@@ -70,7 +73,11 @@ AG.oncall = (function () {
         sh.inc = k + 1;
         sh.incs[k + 1].fired = sh.clock;
         if (INC[k + 1].onFire) INC[k + 1].onFire(a, sim);
-        print('page', fireLine(sh, INC[k + 1]));
+        const next = INC[k + 1], record = sh.incs[k + 1];
+        if (def.verifyEarlyRepairs && next.fixed(a, sim)) {
+          record.readyOnArrival = true; record.fixedAt = sh.clock; record.fixedIdx = sim.history.length;
+        }
+        print('page', fireLine(sh, next));
       } else {
         sh.over = true;
         print('pageok', `📟 ${hhmm(sh)}  🌅 Saare alerts shaant. Shift handover ka waqt.`);
@@ -125,7 +132,7 @@ AG.oncall = (function () {
       const k = sh.inc, cur = sh.incs[k];
       pager.innerHTML = `<div class="oc-top"><span class="oc-clock">🕗 ${AG.oncall.hhmm(sh)}</span><span>Alert ${Math.min(k + 1, INC.length)} / ${INC.length}</span>${sh.risky ? `<span class="oc-risky">⚠️ roke gaye: ${sh.risky}</span>` : ''}</div>` +
         (sh.over ? '<div class="oc-alert ok">🌅 <b>Saare alerts shaant.</b> Shift handover.</div>'
-          : `<div class="oc-alert ${INC[k].sev.includes('SEV1') ? 'sev1' : 'sev2'}">📟 <b>[FIRING] ${INC[k].sev} ${INC[k].id}</b> — ${INC[k].text}
+          : `<div class="oc-alert ${INC[k].sev.includes('SEV1') ? 'sev1' : 'sev2'}">📟 <b>${oncallPageStatus(cur)} ${INC[k].sev} ${INC[k].id}</b> — ${oncallPageText(cur, INC[k])}
             <div class="oc-steps"><span class="${cur.fixedAt != null ? 'ok' : ''}">${cur.fixedAt != null ? '✅' : '⬜'} theek karo</span><span class="${cur.verified ? 'ok' : ''}">${cur.verified ? '✅' : '⬜'} pakka karo — ${INC[k].verifyText}</span></div></div>`) +
         `<div class="oc-done">${sh.incs.map((x, i) => x.resolved ? `<span>✅ ${INC[i].id} · ${x.resolved - x.fired} min</span>` : '').join('')}</div>`;
     }
@@ -196,9 +203,11 @@ AG.oncall = (function () {
       Period: d.Period, EvaluationPeriods: d.EvaluationPeriods, DatapointsToAlarm: d.DatapointsToAlarm || d.EvaluationPeriods, Threshold: d.Threshold,
       ComparisonOperator: d.ComparisonOperator, TreatMissingData: d.TreatMissingData || 'missing' };
   }
-  AG.oncall.alarmsResponse = (region, account) => ({ re: /^aws cloudwatch describe-alarms(?:\s|$)/, out: (sim, m) => {
+  AG.oncall.alarmsResponse = (region, account, checked = false) => ({ options: checked && 'alarm-names* alarm-name-prefix state-value', re: /^aws cloudwatch describe-alarms(?:\s|$)/, out: (sim, m) => {
     const cmd = m.input, flag = n => (cmd.match(new RegExp('--' + n + '\\s+(\\S+)')) || [])[1];
     const names = (cmd.match(/--alarm-names\s+(.+?)(?=\s--|$)/) || [, ''])[1].split(/\s+/).filter(Boolean), prefix = flag('alarm-name-prefix'), state = flag('state-value');
+    if (checked && ((state && !['OK', 'ALARM', 'INSUFFICIENT_DATA'].includes(state)) || (names.length && prefix)))
+      return 'aws: error: choose valid alarm names or a prefix, and a valid state';
     const reg = flag('region') || sim.account.region;   // account.alarmRegions ho toh alarms apne Region mein hi dikhte
     const rows = (sim.account.alarms || []).filter(al => ((al.region || sim.account.region) === reg) && (!names.length || names.includes(al.name)) && (!prefix || al.name.startsWith(prefix)))
       .map(al => view(sim.account, al, region, account)).filter(v => !state || v.StateValue === state);

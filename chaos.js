@@ -63,18 +63,27 @@
     ];
     const files = Object.assign({ 'runbook.md': { desc: 'Runbook', content: d.runbook } }, d.files || {});
     return {
-      type: 'terminal', chaos: true, noPalette: true, deck: d.id, card: card && card.id, account, files,
+      type: 'terminal', chaos: true, checkedReads: !!(card?.read || d.read), labRegion: d.labRegion, noPalette: true, deck: d.id, card: card && card.id, account, files,
       goal: d.alert, tasks: T, success: s => T.every(t => t.check(s)),
       responses: d.responses || [], placeholder: d.placeholder || 'cat runbook.md',
       hints: card ? card.hints : ['cat runbook.md'], solution: card ? card.solution : [],
       successText: 'Galti theek hui aur pakki bhi. Ab neeche batao — <b>kya toota tha?</b>',
-      onTick: sim => {
+      onTick: (sim, print, succeeded) => {
         if (d.reconcile) d.reconcile(sim.account, sim);
         if (!card) return;
         const c = sim.account.cx, f = !!card.fixed(sim.account, sim);
-        if (f && c.fixedAt == null) c.fixedAt = sim.history.length;   // fix wala command iske pehle hai
+        if (f && c.fixedAt == null) {
+          // A mapping read may be the first observation of a completed async update.
+          c.fixedAt = sim.history.length - (card.settlesOnRead && card.verify.test(sim.readCommand) ? 1 : 0);
+        }
         if (!f) { c.fixedAt = null; c.verified = false; return; }
-        if (!c.verified && sim.history.slice(c.fixedAt).some(h => card.verify.test(h))) c.verified = true;
+        if (c.verified || sim.history.length <= c.fixedAt || succeeded === false) return;
+        const read = card.read || d.read;
+        const cmd = read ? sim.readCommand : sim.history.at(-1);
+        if (!card.verify.test(cmd)) return;
+        let data;
+        try { data = JSON.parse(sim.readOutput); } catch { /* curl returns text */ }
+        c.verified = !read || !!read(data, cmd, sim, card);
       },
     };
   }
@@ -92,7 +101,7 @@
     const m = mission(d.id, card.id);
     let live = null;
     const tick = m.onTick;
-    m.onTick = (sim, print) => { live = sim; tick(sim, print); };
+    m.onTick = (sim, print, succeeded) => { live = sim; tick(sim, print, succeeded); };
     arena.appendChild(el('div', 'cx-head', `🎲 <b>Chaos round</b> · ${d.cards.length} mein se <b>ek</b> chhupi galti · dobara khelo toh nayi` +
       (stage.intro ? `<div class="cx-intro">${stage.intro}</div>` : '')));
     const sub = el('div', 'cx-term');

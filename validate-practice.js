@@ -165,13 +165,58 @@ function checkOncallPager(stage, undoHeartbeat = false) {
   assert.deepEqual([...alertsSeen], Array.from(INC.keys()), stage.shift);
   assert.match(pager.innerHTML, /Shift handover/, stage.shift);
   assert.equal(arena.querySelectorAll('.oc-card').length, 1, stage.shift);
+  assert.match(arena.querySelector('.oc-card').innerHTML, /khatarnaak commands: <b>0<\/b>/, stage.shift);
   assert.equal(completions, 0);
   arena.querySelector('.oc-next').click();
   assert.equal(completions, 1, stage.shift);
 }
 
 const pagerStages = levels.flatMap(l => l.stages).filter(s => s.type === 'oncall');
-const reviewedShifts = ['invoice-fanout', 'blind-alarms', 'recs-down', 'bill-shock', 'dr-drill'];
-for (const shift of reviewedShifts) checkOncallPager(pagerStages.find(s => s.shift === shift));
+assert.equal(pagerStages.length, 14);
+assert.deepEqual(Array.from(pagerStages, s => s.shift).sort(), Array.from(AG.oncall.ids()).sort());
+for (const stage of pagerStages) checkOncallPager(stage);
 checkOncallPager(pagerStages.find(s => s.shift === 'blind-alarms'), true);
-console.log('On-call pager checks passed: 5 full shifts and 1 heartbeat undo, repair and handover.');
+console.log('On-call pager checks passed: ' + pagerStages.length + ' full shifts, zero risky commands, plus heartbeat undo and repair.');
+
+const decks = levels.flatMap(l => l.stages).filter(s => s.type === 'chaos');
+assert.equal(decks.length, 14);
+assert.deepEqual(Array.from(decks, s => s.deck).sort(), Array.from(AG.chaos.ids()).sort());
+const math = vm.runInContext('Math', sb);
+let cards = 0;
+for (const stage of decks) {
+  const deck = AG.chaos.deck(stage.deck);
+  for (const [index, card] of deck.cards.entries()) {
+    const arena = mkNode('div'), label = stage.deck + '/' + card.id;
+    const scores = [];
+    // Start a fresh deck and control only its initial random draw.
+    AG.drill.practice().seen['chaos:' + deck.id] = [];
+    const random = math.random;
+    try {
+      math.random = () => (index + 0.5) / deck.cards.length;
+      AG.renderers.chaos(stage, arena, score => scores.push(score));
+    } finally { math.random = random; }
+    assert.equal(arena._chaos.card.id, card.id, label);
+    const terminal = arena.querySelector('.terminal'), input = terminal.querySelector('input');
+    const output = terminal.querySelector('.term-out');
+    for (const cmd of card.solution) {
+      assert.equal(arena.querySelectorAll('.cx-opt').length, 0, label + ' finished too early');
+      const before = output.children.length;
+      input.value = cmd;
+      input.fire('keydown', { key: 'Enter', preventDefault() {} });
+      const error = output.children.slice(before).find(row => row._cls.has('t-err'));
+      assert.ok(!error, label + ' · ' + cmd + ' · ' + error?.textContent);
+    }
+    const choices = arena.querySelectorAll('.cx-opt');
+    assert.equal(choices.length, 3, label);
+    choices.find(b => b.dataset.id === card.id).click();
+    assert.equal(scores.length, 0, label);
+    const next = arena.querySelectorAll('.cx-next');
+    assert.equal(next.length, 1, label);
+    next[0].click();
+    assert.equal(scores.length, 1, label);
+    assert.equal(scores[0].firstTry, 2, label);
+    assert.equal(scores[0].total, 2, label);
+    cards++;
+  }
+}
+console.log('Chaos renderer checks passed: ' + cards + ' cards in ' + decks.length + ' decks, each solved and scored 2/2.');

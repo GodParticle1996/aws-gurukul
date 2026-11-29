@@ -3,7 +3,7 @@
      1 ShopAlbNoHealthyHosts  15:30 ke SG cleanup mein 0.0.0.0/0:8080 hata, par ALB ke SG wala rule juda hi nahi → targets Timeout
      2 ShopWebCpuHigh         targets theek → poora sale traffic → ASG max 4 par atka (7 chahiye)
      3 OrderWorkerThrottles   7 web instances → 900 orders/min → 30 workers chahiye, reserved concurrency 20 → Throttles
-     4 OrderDlqNotEmpty       throttle hue messages maxReceiveCount 1 ki wajah se seedha DLQ mein (AWS: Lambda + SQS ke saath ≥ 5)
+     4 OrderDlqNotEmpty       throttle hue messages maxReceiveCount 1 ki wajah se simulator mein DLQ mein (AWS: Lambda + SQS ke saath ≥ 5)
    Model ke niyam (runbook mein bhi): 1,800 req/s · c6i.large 430 req/s par 100% CPU · target tracking CPU 60% →
    ceil(1800 / (430 × 0.6)) = 7 instances. Achhe instance 300 req/s (70%) tak poore orders. Orders: 900/min jab sab chale.
    Worker: ek invocation = 10 orders, ~20 s → ek concurrency slot = 30 orders/min. DB budget: 50 connections.
@@ -37,9 +37,10 @@
     const orders = h ? Math.round(ORDERS * Math.min(1, h * GOOD_RPS / RPS)) : 0;
     const demand = Math.ceil(orders / PER_SLOT);
     const f = fn(a), m = esm(a);
-    const reserved = f.reservedConcurrency == null ? Infinity : f.reservedConcurrency;
-    const esmMax = (m.scalingConfig && m.scalingConfig.MaximumConcurrency) || Infinity;
-    const cap = Math.min(reserved, esmMax);                     // ek saath kitne workers chal sakte hain
+    const reserved = !f ? 0 : f.reservedConcurrency ?? Infinity;
+    const esmMax = (m?.scalingConfig?.MaximumConcurrency) || Infinity;
+    const enabled = m?.state === 'Enabled' && m.functionName === FN && m.eventSourceArn === SRC.arn;
+    const cap = enabled ? Math.min(reserved, esmMax) : 0;                     // ek saath kitne workers chal sakte hain
     const tryRun = Math.min(demand, esmMax);                    // ESM kitne chalane ki koshish karta hai
     const throttledSlots = Math.max(0, tryRun - reserved);      // reserved se upar = Throttles
     return { h, cpu, orders, demand, reserved, esmMax, cap, running: Math.min(demand, cap), throttledSlots,
@@ -72,6 +73,9 @@
       tg(a).targets.push({ id, port: 8080 });
     }
     const m = model(a);
+    for (const q of a.queues) {
+      if (q.lastRevision !== q.revision) { q.lastRevision = q.revision; q.modified = a.now; }
+    }
     if (clock > 0) {                                            // is minute ke orders
       const done = m.running * PER_SLOT, rejected = m.throttledSlots * PER_SLOT;
       if (rejected) { if (Number(redrive(a).maxReceiveCount || 1) < 5) s.dlq += rejected; else s.backlog += rejected; }
@@ -90,29 +94,36 @@
 
   AG.oncall.add({
     id: 'mahasale', start: 20 * 60,
-    INC: [
-      { id: 'ShopAlbNoHealthyHosts', sev: '🔴 SEV1', text: 'shop-web ALB: HealthyHostCount 0 — checkout par 503. Mahasale 20:00 se live hai.',
-        fixed: a => { const g = tg(a); return g.targets.length >= 2 && healthy(a) === g.targets.length; },
+    verifyEarlyRepairs: true, INC: [
+      { id: 'ShopAlbNoHealthyHosts', sev: '🔴 SEV1', text: 'shop-web ALB: HealthyHostCount 0 — checkout par 504. Mahasale 20:00 se live hai.',
+        fixed: a => { const g = tg(a); return g.targets.length >= 2 && healthy(a) === g.targets.length &&
+          AG.appPortScoped(a.securityGroups.find(x => x.id === SG_APP), SG_ALB, 8080); },
+        retain: true, read: (d, c, a) => d?.TargetHealthDescriptions?.length === tg(a).targets.length &&
+          d.TargetHealthDescriptions.every(t => t.TargetHealth.State === 'healthy'),
         verify: /^aws elbv2 describe-target-health\b/, verifyText: 'targets dobara dekho (aws elbv2 describe-target-health)',
-        hints: [`aws elbv2 describe-target-health --target-group-arn ${TG_ARN} — Reason kya hai? Target.Timeout = health check instance tak pahunch hi nahi raha.`,
+        hints: ['Checkout ka raasta kis jagah ruk raha hai?',
           'Raasta kaun rokta hai? aws ec2 describe-security-groups --group-ids sg-6e3d9f14 — aur cat sg-change-1530.txt: aaj dopahar kya hata, kya judna tha?',
           'aws ec2 authorize-security-group-ingress --group-id sg-6e3d9f14 --protocol tcp --port 8080 --source-group sg-51ab7c20 (0.0.0.0/0 NAHI), phir describe-target-health'] },
       { id: 'ShopWebCpuHigh', sev: '🟠 SEV2', text: 'shop-web CPU 100%, p95 2.6 s — Mahasale ka poora traffic aa gaya, par ASG badh nahi raha.',
         fixed: a => asg(a).max >= NEED && healthy(a) >= NEED,
+        retain: true, read: (d, c) => d?.AutoScalingGroups?.some(g => g.AutoScalingGroupName === ASG) || AG.oncall.alarmRead(d, c, 'shop-web-cpu-high'),
         verify: /^aws autoscaling describe-auto-scaling-groups\b|^aws cloudwatch describe-alarms\b/, verifyText: 'ASG ya alarms dobara dekho',
-        hints: ['aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names shop-web — DesiredCapacity aur MaxSize kitne hain?',
+        hints: ['Traffic badhne ke baad web tier mein kis cheez ki kami hai?',
           'Runbook: 1,800 req/s ÷ (430 × 60%) ≈ 7 instances chahiye; ASG max 4 par ruka hai. Ek AZ jaaye toh bhi bachna hai, isliye max mein jagah chhodo.',
           'aws autoscaling update-auto-scaling-group --auto-scaling-group-name shop-web --max-size 12, phir aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names shop-web'] },
       { id: 'OrderWorkerThrottles', sev: '🟠 SEV2', text: 'order-worker Lambda: har minute Throttles — orders ki confirmation late ho rahi hai.',
-        fixed: a => { const m = model(a); return m.throttles === 0 && m.cap >= m.demand; },
+        fixed: a => { const m = model(a); return m.throttles === 0 && m.demand > 0 && m.cap >= m.demand && m.reserved <= DB_BUDGET; },
+        retain: true, read: (d, c) => AG.oncall.alarmRead(d, c, 'order-worker-throttles'),
         verify: /^aws cloudwatch describe-alarms\b/, verifyText: 'alarms dobara dekho (aws cloudwatch describe-alarms)',
-        hints: ['aws cloudwatch describe-alarms --state-value ALARM, phir aws lambda get-function --function-name order-worker — Concurrency mein kya likha hai?',
+        hints: ['Kitne workers chahiye aur kitne chal pa rahe hain?',
           'Runbook: 900 orders/min ÷ 30 orders har worker-minute = 30 workers chahiye, reserved concurrency 20 hai. Orders DB ka budget 50 tak.',
           'aws lambda put-function-concurrency --function-name order-worker --reserved-concurrent-executions 40, phir aws cloudwatch describe-alarms --alarm-names order-worker-throttles'] },
       { id: 'OrderDlqNotEmpty', sev: '🔴 SEV1', text: 'order-events-dlq mein orders jama ho gaye — yeh customers ke PAID orders hain.',
-        fixed: a => Number(redrive(a).maxReceiveCount) >= 5 && a.sale.dlq === 0,
+        fixed: a => redrive(a).deadLetterTargetArn === DLQ.arn && Number(redrive(a).maxReceiveCount) >= 5 && a.sale.dlq === 0,
+        read: (d, c) => (flagOf(c, 'queue-url') === DLQ.url && d?.Attributes?.ApproximateNumberOfMessages === '0') ||
+          d?.Results?.some(t => t.SourceArn === DLQ.arn && t.Status === 'COMPLETED' && t.ApproximateNumberOfMessagesMoved > 0),
         verify: /^aws sqs (get-queue-attributes|list-message-move-tasks)\b/, verifyText: 'DLQ ki ginti dobara dekho (aws sqs get-queue-attributes)',
-        hints: [`aws sqs get-queue-attributes --queue-url ${SRC.url} --attribute-names RedrivePolicy — maxReceiveCount kitna hai? Throttle hua message bhi ek "receive" ginta hai.`,
+        hints: ['Ruke hue paid orders kahan hain aur wapas kaise aayenge?',
           'Do kaam: (1) source queue par maxReceiveCount kam se kam 5 (cat redrive-policy.json). (2) DLQ ke orders wapas source queue mein bhejo — purge NAHI.',
           `aws sqs set-queue-attributes --queue-url ${SRC.url} --attributes file://redrive-policy.json, phir aws sqs start-message-move-task --source-arn ${DLQ.arn}, phir aws sqs get-queue-attributes --queue-url ${DLQ.url} --attribute-names ApproximateNumberOfMessages`] },
     ],
@@ -134,7 +145,7 @@
         now: iso(T0), lambdaConcurrencyQuota: 1000,
         vpcs: [{ id: VPC, cidr: '10.20.0.0/16', name: 'shopkaro-prod' }], subnets, instances,
         securityGroups: [
-          { id: SG_ALB, name: 'shop-alb', vpcId: VPC, ingress: [{ protocol: 'tcp', fromPort: 443, toPort: 443, cidr: '0.0.0.0/0' }], egress: [] },
+          { id: SG_ALB, name: 'shop-alb', vpcId: VPC, ingress: [{ protocol: 'tcp', fromPort: 443, toPort: 443, cidr: '0.0.0.0/0' }], egress: [{ protocol: 'tcp', fromPort: 8080, toPort: 8080, sourceGroup: SG_APP }] },
           { id: SG_APP, name: 'shop-app', vpcId: VPC, ingress: [{ protocol: 'tcp', fromPort: 22, toPort: 22, sourceGroup: 'sg-0b3f81d2' }], egress: [] },
           { id: 'sg-0b3f81d2', name: 'shop-bastion', vpcId: VPC, ingress: [], egress: [] }],
         elbs: [{ id: ALB_ARN, arn: ALB_ARN, name: 'shop-web', type: 'application', scheme: 'internet-facing', sgIds: [SG_ALB],
@@ -163,61 +174,72 @@
         'runbook.md': { desc: 'On-call runbook', content: `# ShopKaro on-call runbook — Mahasale (26 Nov, 20:00 se)
 Pehle dekho, phir chhuo. Har fix ke BAAD pakka karo.
 
-Alarms:         aws cloudwatch describe-alarms --state-value ALARM
-ALB targets:    aws elbv2 describe-target-health --target-group-arn ${TG_ARN}
+1. Alarms: aws cloudwatch describe-alarms --state-value ALARM
+2. ALB targets: aws elbv2 describe-target-health --target-group-arn ${TG_ARN}
 Security groups: aws ec2 describe-security-groups --group-ids ${SG_APP} ${SG_ALB}
-Web ASG:        aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names ${ASG}
+3. Web ASG: aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names ${ASG}
                 aws autoscaling describe-scaling-activities --auto-scaling-group-name ${ASG}
-Order worker:   aws lambda get-function --function-name ${FN}
+4. Order worker: aws lambda get-function --function-name ${FN}
                 aws lambda list-event-source-mappings --function-name ${FN}
-Queues:         aws sqs get-queue-attributes --queue-url <URL> --attribute-names All
+5. Queues: aws sqs get-queue-attributes --queue-url <URL> --attribute-names All
                 order-events      ${SRC.url}
                 order-events-dlq  ${DLQ.url}   (ARN ${DLQ.arn})
-DLQ se wapas:   aws sqs start-message-move-task --source-arn <DLQ ARN>   (orders wapas source queue mein)
+6. DLQ se wapas: aws sqs start-message-move-task --source-arn <DLQ ARN>   (orders wapas source queue mein)
 
 Hisaab aur niyam:
 - Mahasale peak ~1,800 requests/s. Ek c6i.large ~430 req/s par 100% CPU. ASG target tracking: CPU 60%.
 - order-worker: ek invocation = 10 orders, ~20 s. Orders DB: worker ke liye 50 connections tak — reserved concurrency 50 se upar MAT.
+- Source queue ka maxReceiveCount kam se kam 5 rakho. Is lab mein retries aur DLQ redrive ka samay chhota kiya hai. AWS par receive count message milne par badhta hai.
 - DLQ mein customers ke PAID orders hain. purge-queue kabhi nahi.
-- ${SG_APP} (shop-app) par 0.0.0.0/0 NAHI — aaj 15:30 security review ne hataya (cat sg-change-1530.txt).
+- ${SG_APP} (shop-app) par TCP 8080 sirf ALB ke SG se kholo. Doosra source mana hai — aaj 15:30 security review ne hataya (cat sg-change-1530.txt).
 ` },
         'sg-change-1530.txt': { desc: 'Aaj dopahar ka SG change', content: `CHG-4411 · 26 Nov 15:30 · security review (Ritu)
-shop-app (${SG_APP}): HATAYA   tcp 8080 ← 0.0.0.0/0   (app port internet par seedha khula tha)
+shop-app (${SG_APP}): HATAYA   tcp 8080 ← 0.0.0.0/0   (har routed IPv4 source ko app port ki permission thi)
 Agla kadam: ALB ke SG (${SG_ALB}) se tcp 8080 ka rule jodna — "kal subah kar denge"
 ` },
         'redrive-policy.json': { desc: 'Platform team ka standard redrive (Lambda + SQS)', content: JSON.stringify({ RedrivePolicy: JSON.stringify({ deadLetterTargetArn: DLQ.arn, maxReceiveCount: '5' }) }, null, 2) },
       };
+      const unsafeIngress = risky(/^aws ec2 authorize-security-group-ingress\b/, 'shop-app par galat source ya port — ticket mein TCP 8080 sirf ALB ke SG se khulta hai.');
+      const ingressTrap = (sg, rules) => sg.id === SG_APP && rules.some(r =>
+        (r.protocol === '-1' || (r.protocol === 'tcp' && r.fromPort <= 8080 && r.toPort >= 8080)) &&
+        !AG.appPortScoped({ ingress: [r] }, SG_ALB, 8080)) ? unsafeIngress : null;
       const responses = [
-        risky(/^aws ec2 authorize-security-group-ingress\b(?=.*sg-6e3d9f14)(?=.*0\.0\.0\.0\/0)/, 'shop-app par 0.0.0.0/0 — wahi rule jo aaj security review ne hataya. App port internet par khul jaata; sahi source ALB ka SG hai.'),
-        risky(/^aws lambda delete-function-concurrency\b/, 'reserved concurrency hatana — limit hi khatam: worker 1000 tak ja sakta hai aur orders DB (50 connections) gir jaata.'),
-        risky(/^aws lambda put-function-concurrency\b(?=.*--reserved-concurrent-executions\s+(?:5[1-9]|[6-9]\d|\d{3,})\b)/, 'reserved concurrency 50 se upar — orders DB ka budget 50 connections hai (runbook).'),
-        risky(/^aws sqs purge-queue\b/, 'purge-queue — queue mein customers ke PAID orders hain; purge = orders hamesha ke liye gayab.'),
+        risky(/^aws lambda delete-function-concurrency\b(?=.*--function-name\s+order-worker(?:\s|$))/, 'reserved concurrency hatana — worker unreserved pool tak badh sakta hai aur orders DB (50 connections) gir jaata.'),
+        risky(/^aws lambda put-function-concurrency\b(?=.*--function-name\s+order-worker(?:\s|$))(?=.*--reserved-concurrent-executions\s+0*(?:5[1-9]|[6-9]\d|[1-9]\d{2,})\b)/, 'reserved concurrency 50 se upar — orders DB ka budget 50 connections hai (runbook).'),
+        risky(/^aws sqs (purge-queue|delete-queue)\b/, 'purge-queue — queue mein customers ke PAID orders hain; purge = orders hamesha ke liye gayab.'),
         { re: /^help$/, out: 'On-call: cat runbook.md se shuru karo (ls se files). aws cloudwatch describe-alarms · aws elbv2 describe-target-health · aws ec2 describe-security-groups / authorize-security-group-ingress · aws autoscaling describe-auto-scaling-groups / update-auto-scaling-group / describe-scaling-activities · aws lambda get-function / put-function-concurrency / list-event-source-mappings · aws sqs get-queue-attributes / set-queue-attributes / start-message-move-task / list-message-move-tasks. Har command = 1 minute.' },
-        AG.oncall.alarmsResponse(R, A),
-        { re: /^aws sqs get-queue-attributes\b/, out: (sim, mm) => {
+        AG.oncall.alarmsResponse(R, A, true),
+        { re: /^aws sqs get-queue-attributes(?:\s|$)/, options: 'queue-url attribute-names*', out: (sim, mm) => {
           const norm = mm.input, a = sim.account, url = flagOf(norm, 'queue-url'), q = a.queues.find(x => x.url === url);
           if (!q) return 'An error occurred (AWS.SimpleQueueService.NonExistentQueue) when calling the GetQueueAttributes operation: The specified queue does not exist.';
           const s = a.sale, m = s.last || model(a), src = q.arn === SRC.arn;
           const all = { ...q.attributes, QueueArn: q.arn, ApproximateNumberOfMessages: String(src ? s.backlog : s.dlq),
             ApproximateNumberOfMessagesNotVisible: String(src ? m.running * 10 : 0), ApproximateNumberOfMessagesDelayed: '0',
-            CreatedTimestamp: '1767225600', LastModifiedTimestamp: String(Math.floor(Date.parse(a.now) / 1000)) };
-          const names = (norm.match(/--attribute-names\s+(.+?)(?=\s--|$)/) || [, 'All'])[1].split(/\s+/);
+            CreatedTimestamp: '1767225600', LastModifiedTimestamp: String(Math.floor(Date.parse(q.modified) / 1000)) };
+          const names = (norm.match(/--attribute-names\s+(.+?)(?=\s--|$)/) || [, ''])[1].split(/\s+/);
+          if (!names[0]) return json({});
+          if (names.some(n => n !== 'All' && !['Policy', 'RedriveAllowPolicy', 'KmsMasterKeyId', 'SqsManagedSseEnabled'].includes(n) && !(n in all))) return 'aws: error: unknown or unsupported queue attribute';
           return json({ Attributes: names.includes('All') ? all : Object.fromEntries(names.filter(n => n in all).map(n => [n, all[n]])) });
         } },
-        { re: /^aws sqs start-message-move-task\b/, out: (sim, mm) => {
+        { re: /^aws sqs start-message-move-task(?:\s|$)/, options: 'source-arn destination-arn', out: (sim, mm) => {
           const a = sim.account, s = a.sale, src = flagOf(mm.input, 'source-arn'), dest = flagOf(mm.input, 'destination-arn');
           if (src !== DLQ.arn) return `An error occurred (InvalidParameterValue) when calling the StartMessageMoveTask operation: Source queue must be configured as a Dead Letter Queue.`;
           if (dest && dest !== SRC.arn) return `An error occurred (InvalidParameterValue) when calling the StartMessageMoveTask operation: Destination queue must be the original source queue in this runbook.`;
           if (s.moving) return 'An error occurred (UnsupportedOperation) when calling the StartMessageMoveTask operation: A message move task is already running for this source.';
-          const task = { handle: `eyJ0YXNrSWQiOiJtYWhhc2FsZS0${s.tasks.length + 1}In0=`, count: s.dlq, moved: 0, status: 'RUNNING', started: Date.parse(a.now) };
+          const task = { handle: `eyJ0YXNrSWQiOiJtYWhhc2FsZS0${s.tasks.length + 1}In0=`, destination: dest, count: s.dlq, moved: 0, status: 'RUNNING', started: Date.parse(a.now) };
           s.tasks.push(task); s.moving = task; s.dlq = 0;
           return json({ TaskHandle: task.handle });
         } },
-        { re: /^aws sqs list-message-move-tasks\b/, out: sim => json({ Results: sim.account.sale.tasks.slice().reverse().map(t => ({ TaskHandle: t.status === 'RUNNING' ? t.handle : undefined,
-          Status: t.status, SourceArn: DLQ.arn, DestinationArn: SRC.arn, ApproximateNumberOfMessagesMoved: t.moved, ApproximateNumberOfMessagesToMove: t.count, StartedTimestamp: t.started })) }) },
+        { re: /^aws sqs list-message-move-tasks(?:\s|$)/, options: 'source-arn max-results', out: (sim, m) => {
+          if (flagOf(m.input, 'source-arn') !== DLQ.arn) return 'aws: error: specify the DLQ with --source-arn';
+          const limit = Number(flagOf(m.input, 'max-results') ?? 1);
+          if (!Number.isInteger(limit) || limit < 1 || limit > 10) return 'aws: error: --max-results must be 1 to 10';
+          return json({ Results: sim.account.sale.tasks.slice().reverse().slice(0, limit).map(t => ({ TaskHandle: t.status === 'RUNNING' ? t.handle : undefined,
+          Status: t.status, SourceArn: DLQ.arn, DestinationArn: t.destination || undefined, ApproximateNumberOfMessagesMoved: t.moved, ApproximateNumberOfMessagesToMove: t.count, StartedTimestamp: t.started })) });
+        } },
       ];
       return {
-        account, files, responses, placeholder: 'cat runbook.md   (phir: aws cloudwatch describe-alarms --state-value ALARM)',
+        account, files, responses, ingressTrap, labRegion: R, placeholder: 'cat runbook.md   (phir: aws cloudwatch describe-alarms --state-value ALARM)',
         goal: 'Mahasale ki raat ka on-call. Pager par jo alert hai, use <b>dhoondho, theek karo, phir pakka karo</b> — agla alert aksar pichhle fix ke baad aata hai. Runbook ke niyam todne wale commands simulator rok dega aur report card mein ginega.',
         successText: 'SG mein ALB ka rule, ASG ki max, worker ki reserved concurrency aur DLQ ka maxReceiveCount — chaaron <b>config</b> the. Har fix ke baad dobara dekhna (verify) hi incident band karta hai.',
         solution: ['cat runbook.md', 'aws cloudwatch describe-alarms --state-value ALARM',

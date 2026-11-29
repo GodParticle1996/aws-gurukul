@@ -19,7 +19,15 @@
   const asg = a => a.asgs.find(g => g.name === ASG);
   const appSg = a => a.securityGroups.find(g => g.id === SG_APP);
   const allHealthy = a => { const g = tg(a); return g.targets.length >= 2 && g.targets.every(t => AG.targetHealth(a, g, t).State === 'healthy'); };
-  const worldOn8080 = a => (appSg(a).ingress || []).some(r => r.cidr === '0.0.0.0/0' && (r.protocol === '-1' || (r.fromPort <= 8080 && 8080 <= r.toPort)));
+  const healthy = a => {
+    const g = tg(a), group = asg(a);
+    return g && group && group.targetGroupARNs?.includes(TG) && g.healthCheckPath === '/healthz' && String(g.matcher).split(',').every(part => {
+      const [lo, hi = lo] = part.split('-').map(Number);
+      return lo >= 200 && hi < 300;
+    }) && ['traffic-port', '8080', undefined].includes(g.healthCheckPort) && allHealthy(a) &&
+      AG.appPortScoped(appSg(a), SG_ALB, 8080) && group.healthCheckType === 'ELB' &&
+      group.instances.length === group.desired && group.instances.every(id => g.targets.some(t => t.id === id));
+  };
   const H1 = 'Runbook ke teeno probe chalao: curl, describe-target-health, describe-auto-scaling-groups. Kaunsa jawab galat hai? Uska Reason/field dhyaan se padho.';
   const health = `aws elbv2 describe-target-health --target-group-arn ${TG}`;
   const groups = `aws elbv2 describe-target-groups --target-group-arns ${TG}`;
@@ -48,7 +56,7 @@
       region: R, callerIdentity: { Account: A, UserId: 'AIDASHOPKAROOPS', Arn: `arn:aws:iam::${A}:user/ops` },
       vpcs: [{ id: VPC, cidr: '10.30.0.0/16', name: 'shopkaro' }], subnets, instances,
       securityGroups: [
-        { id: SG_ALB, name: 'shopkaro-alb', vpcId: VPC, ingress: [{ protocol: 'tcp', fromPort: 443, toPort: 443, cidr: '0.0.0.0/0' }], egress: [] },
+        { id: SG_ALB, name: 'shopkaro-alb', vpcId: VPC, ingress: [{ protocol: 'tcp', fromPort: 443, toPort: 443, cidr: '0.0.0.0/0' }], egress: [{ protocol: 'tcp', fromPort: 8080, toPort: 8080, sourceGroup: SG_APP }] },
         { id: SG_APP, name: 'shopkaro-app', vpcId: VPC, ingress: [{ protocol: 'tcp', fromPort: 8080, toPort: 8080, sourceGroup: SG_ALB }], egress: [] }],
       elbs: [{ id: ALB, arn: ALB, name: 'shopkaro-web', type: 'application', scheme: 'internet-facing', sgIds: [SG_ALB],
         listeners: [{ Port: 443, Protocol: 'HTTPS', DefaultActions: [{ Type: 'forward', TargetGroupArn: TG }] }] }],
@@ -58,7 +66,14 @@
         healthCheckType: 'ELB', gracePeriod: 180, warmup: 120, targetGroupARNs: [TG], activities: [],
         launchTemplate: { id: 'lt-0c7a3e9b51d2f4e86', version: '12', type: 't3.medium', healthPath: '/healthz', appPort: 8080, sgIds: [SG_APP] } }],
     },
-    responses: [{ re: /^curl\b/, out: sim => curl(sim) }],
+    labRegion: R,
+    responses: [{ re: /^curl\b/, out: (sim, m) => {
+      const urls = m.args.slice(1).filter(arg => !arg.startsWith('-'));
+      if (urls.length !== 1 || ![URL, URL.slice(0, -1)].includes(urls[0])) return 'aws: error: is lab mein curl ' + URL + ' par chalao';
+      return curl(sim);
+    } }],
+    read: (d, c, sim) => d?.TargetHealthDescriptions?.length > 0 && d.TargetHealthDescriptions.every(t => t.TargetHealth.State === 'healthy') ||
+      d?.AutoScalingGroups?.some(g => g.AutoScalingGroupName === ASG && g.HealthCheckType === 'ELB') || /^HTTP\/2 200\b/.test(sim.readOutput),
     alert: '<b>📟 10:40 — ShopKaro.</b> Kal raat load balancer aur Auto Scaling ki settings ek naye template se dobara lagi. Aaj subah ke dashboard par ek nishaan laal hai. <b>Ek</b> config galat hai. Shuru: <code>cat runbook.md</code>.',
     placeholder: 'cat runbook.md   (phir: curl -i ' + URL + ')',
     runbook: `# ShopKaro web — "naye template ke baad" jaanch
@@ -66,17 +81,17 @@
 2. ALB ki nazar:       ${health}
                        → saare targets "healthy"
 3. ASG ki nazar:       ${asgShow}
-                       → har instance Healthy, HealthCheckType ELB
+                       → har instance Healthy, HealthCheckType ELB, yahi target group ASG se juda ho
 Settings:  ${groups}   (HealthCheckPath / HealthCheckPort / Matcher)
            aws ec2 describe-security-groups --group-ids ${SG_APP} ${SG_ALB}
 Badlaav:   aws elbv2 modify-target-group --target-group-arn <TG> --health-check-path|--health-check-port|--matcher ...
            aws ec2 authorize-security-group-ingress ... · aws autoscaling update-auto-scaling-group ...
-Niyam:     app /healthz par 200 deti hai, port 8080. App SG par 0.0.0.0/0 nahi. Ek baar mein EK badlaav, phir probe dobara.
+Niyam:     app /healthz par 200 deti hai, port 8080. App SG par TCP 8080 sirf ALB SG se aana chahiye. Matcher 200 accept kare aur sirf 2xx codes le. Ek baar mein EK badlaav, phir probe dobara.
 Yaad:      saare targets laal hon toh ALB fail-open karta hai — curl 200 ka matlab "sab theek" nahi.`,
     cards: [
       { id: 'hc-path', title: 'Target group ka health check path /healthz se /health ho gaya',
         break: a => { tg(a).healthCheckPath = '/health'; },
-        fixed: a => tg(a).healthCheckPath === '/healthz' && allHealthy(a),
+        fixed: healthy,
         verify: /^aws elbv2 describe-target-health\b/, verifyText: 'targets dobara dekho (describe-target-health)',
         hints: [H1, 'Reason Target.ResponseCodeMismatch, codes [404]: checker jis path par jaata hai, woh app mein hai hi nahi. describe-target-groups mein HealthCheckPath dekho.',
           `aws elbv2 modify-target-group --target-group-arn ${TG} --health-check-path /healthz, phir describe-target-health`],
@@ -84,7 +99,7 @@ Yaad:      saare targets laal hon toh ALB fail-open karta hai — curl 200 ka ma
         why: 'App <b>/healthz</b> par jawab deti hai; check /health maang raha tha → 404 → <b>ResponseCodeMismatch</b>. Sab targets laal par ALB fail-open, isliye curl 200 tha. ELB health wala ASG aise targets ko replace bhi karne lagta.' },
       { id: 'hc-matcher', title: 'Health check ka success code 200 se 301 ho gaya',
         break: a => { tg(a).matcher = '301'; },
-        fixed: a => ['200', '200-299'].includes(String(tg(a).matcher)) && allHealthy(a),
+        fixed: healthy,
         verify: /^aws elbv2 describe-target-health\b/, verifyText: 'targets dobara dekho (describe-target-health)',
         hints: [H1, 'Reason ResponseCodeMismatch, codes [200]: app ne 200 diya, phir bhi fail? describe-target-groups mein Matcher kya maangta hai?',
           `aws elbv2 modify-target-group --target-group-arn ${TG} --matcher HttpCode=200, phir describe-target-health`],
@@ -92,7 +107,7 @@ Yaad:      saare targets laal hon toh ALB fail-open karta hai — curl 200 ka ma
         why: 'App 200 de rahi thi, par matcher sirf <b>301</b> ko safal maanta tha → codes [200] par fail. Matcher wahi rakho jo health endpoint sach mein deta hai; 200-499 jaisi chaudi range toote app ko bhi hara dikhati.' },
       { id: 'hc-port', title: 'Health check port traffic-port se 9090 ho gaya',
         break: a => { tg(a).healthCheckPort = '9090'; },
-        fixed: a => ['traffic-port', '8080', undefined].includes(tg(a).healthCheckPort) && allHealthy(a),
+        fixed: healthy,
         verify: /^aws elbv2 describe-target-health\b/, verifyText: 'targets dobara dekho (describe-target-health)',
         hints: [H1, 'Reason Target.Timeout, par curl 200 — asli traffic pahunch raha hai. describe-target-health mein HealthCheckPort kitna hai? App kis port par sunti hai?',
           `aws elbv2 modify-target-group --target-group-arn ${TG} --health-check-port traffic-port, phir describe-target-health`],
@@ -100,7 +115,7 @@ Yaad:      saare targets laal hon toh ALB fail-open karta hai — curl 200 ka ma
         why: 'Har target par <b>HealthCheckPort 9090</b> tha; app 8080 par sunti hai aur SG sirf 8080 kholta hai → check timeout. <b>traffic-port</b> rakho, taaki check wahi port dekhe jahan asli traffic jaata hai.' },
       { id: 'sg-rule', title: 'App SG se ALB wala 8080 ka rule hat gaya',
         break: a => { appSg(a).ingress = []; },
-        fixed: a => allHealthy(a) && !worldOn8080(a),
+        fixed: healthy,
         verify: /^aws elbv2 describe-target-health\b|^curl\b/, verifyText: 'targets ya curl dobara dekho',
         hints: [H1, 'Reason Target.Timeout aur curl 504: health check hi nahi, asli traffic bhi nahi pahunch raha. Instances ke SG mein 8080 kaun kholta hai?',
           `aws ec2 authorize-security-group-ingress --group-id ${SG_APP} --protocol tcp --port 8080 --source-group ${SG_ALB} (0.0.0.0/0 nahi), phir describe-target-health`],
@@ -109,7 +124,7 @@ Yaad:      saare targets laal hon toh ALB fail-open karta hai — curl 200 ka ma
         why: 'Health check aur asli traffic dono ALB ke SG se aate hain. Rule hata toh dono <b>timeout</b>: sab targets laal aur fail-open bhi kaam nahi aaya — curl <b>504</b>. Source mein ALB ka SG do, 0.0.0.0/0 nahi.' },
       { id: 'asg-ec2', title: 'ASG ka health check type ELB se EC2 ho gaya',
         break: a => { asg(a).healthCheckType = 'EC2'; a.instances[1].appHealthy = false; },
-        fixed: a => asg(a).healthCheckType === 'ELB' && allHealthy(a),
+        fixed: healthy,
         verify: /^aws elbv2 describe-target-health\b|^aws autoscaling describe-auto-scaling-groups\b/, verifyText: 'targets ya ASG dobara dekho',
         hints: [H1, 'Ek target FailedHealthChecks par laal, par ASG usi instance ko Healthy bolta hai. ASG kiski baat sunta hai — EC2 status check ya ALB?',
           `aws autoscaling update-auto-scaling-group --auto-scaling-group-name ${ASG} --health-check-type ELB, phir describe-target-health`],

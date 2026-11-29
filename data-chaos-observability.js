@@ -34,10 +34,20 @@
       TreatMissingData: 'missing', ActionsEnabled: true, AlarmActions: [PAGER] } };
   const clone = x => JSON.parse(JSON.stringify(x));
   const alarm = a => (n => a.alarms.find(x => x.name === n));
-  const def = (a, n) => alarm(a)(n).definition;
-  const reviewed = (a, n) => JSON.stringify(def(a, n)) === JSON.stringify(defs[n]);
+  const def = (a, n) => alarm(a)(n)?.definition;
+  const reviewed = (a, n) => {
+    const d = def(a, n), e = defs[n];
+    if (!d) return false;
+    return ['Namespace', 'MetricName', 'Statistic', 'ExtendedStatistic', 'Threshold', 'ComparisonOperator', 'Period', 'EvaluationPeriods']
+      .every(k => d[k] === e[k]) && (d.DatapointsToAlarm ?? d.EvaluationPeriods) === e.DatapointsToAlarm &&
+      (d.TreatMissingData ?? 'missing') === e.TreatMissingData &&
+      (!e.ExtendedStatistic || (d.EvaluateLowSampleCountPercentile ?? 'evaluate') === e.EvaluateLowSampleCountPercentile) &&
+      d.Dimensions?.length === 1 && d.Dimensions[0].Name === e.Dimensions[0].Name && d.Dimensions[0].Value === e.Dimensions[0].Value &&
+      (!d.Unit || d.Unit === series.find(s => s.metric === e.MetricName).unit) && d.ActionsEnabled !== false && d.AlarmActions?.includes(PAGER);
+  };
   const state = (a, n) => AG.capacityAlarmSnapshot(a, alarm(a)(n)).state;
-  const H1 = 'Game day mein teeno alarm ALARM hone chahiye aur ops-pager tak jaane chahiye. describe-alarms padho: StateValue, statistic, dimension, missing data, actions — kaunsa alag hai?';
+  const healthy = a => Object.keys(defs).every(n => reviewed(a, n) && state(a, n) === 'ALARM');
+  const H1 = 'Game day mein teeno alarm ALARM hone chahiye aur actions ops-pager par lage hone chahiye. describe-alarms padho: StateValue, statistic, dimension, missing data, actions — kaunsa alag hai?';
   const desc = 'aws cloudwatch describe-alarms';
   const descOne = n => `aws cloudwatch describe-alarms --alarm-names ${n}`;
   const put = n => `aws cloudwatch put-metric-alarm --cli-input-json file://${n}.json`;
@@ -53,6 +63,7 @@
       alarms: Object.keys(defs).map((n, i) => ({ name: n, alarmId: 'gd-alarm-' + (i + 1), revision: 0, state: 'OK', definition: clone(defs[n]), metric: defs[n].MetricName, namespace: defs[n].Namespace })),
       topics: [{ name: 'ops-pager', arn: PAGER, topicId: 'topic-gd', attributes: { MaximumMessageSize: '262144' }, dedup: [], subscriptions: [] }],
     },
+    labRegion: R,
     files: Object.fromEntries(Object.keys(defs).map(n => [n + '.json', { desc: 'Review kiya alarm: ' + n, content: JSON.stringify(defs[n], null, 2) }])),
     alert: '<b>📟 03:00 — ShopKaro game day.</b> Team ne jaan-boojh kar checkout ka p99 badhaya, heartbeat band kiya aur orders DB ka CPU 95% kiya. Kal raat alarms ek naye template se dobara bane. <b>Ek</b> alarm galat hai. Shuru: <code>cat runbook.md</code>.',
     placeholder: 'cat runbook.md   (phir: aws cloudwatch describe-alarms)',
@@ -70,7 +81,7 @@ Niyam:    ek baar mein EK badlaav, phir describe-alarms dobara.`,
     cards: [
       { id: 'p99-average', title: 'checkout-p99 alarm p99 ki jagah Average dekhne laga',
         break: a => { const d = def(a, 'checkout-p99'); delete d.ExtendedStatistic; delete d.EvaluateLowSampleCountPercentile; d.Statistic = 'Average'; },
-        fixed: a => reviewed(a, 'checkout-p99') && state(a, 'checkout-p99') === 'ALARM',
+        fixed: healthy, read: d => d?.MetricAlarms?.some(row => row.AlarmName === 'checkout-p99' && row.StateValue === 'ALARM'),
         verify: /^aws cloudwatch describe-alarms\b/, verifyText: 'describe-alarms dobara chalao',
         hints: [H1, 'checkout-p99 OK hai jabki p99 2.4 s hai. Alarm kaunsa statistic dekh raha hai? get-metric-statistics se Average aur p99 milao.',
           `${put('checkout-p99')}, phir ${descOne('checkout-p99')}`],
@@ -78,7 +89,7 @@ Niyam:    ek baar mein EK badlaav, phir describe-alarms dobara.`,
         why: '<b>Average</b> 0.31 s tha — dheemi requests ko chhupa liya — jabki <b>p99</b> 2.4 s. User ka dard p99 mein dikhta hai; latency alarm p99 par rakho.' },
       { id: 'missing-notbreaching', title: 'Heartbeat alarm mein missing data ko notBreaching maana gaya',
         break: a => { def(a, 'checkout-heartbeat').TreatMissingData = 'notBreaching'; },
-        fixed: a => reviewed(a, 'checkout-heartbeat') && state(a, 'checkout-heartbeat') === 'ALARM',
+        fixed: healthy, read: d => d?.MetricAlarms?.some(row => row.AlarmName === 'checkout-heartbeat' && row.StateValue === 'ALARM'),
         verify: /^aws cloudwatch describe-alarms\b/, verifyText: 'describe-alarms dobara chalao',
         hints: [H1, 'Heartbeat 02:55 se band hai, phir bhi checkout-heartbeat OK. Data aana hi band ho jaaye toh alarm use kya maanta hai — TreatMissingData?',
           `${put('checkout-heartbeat')}, phir ${descOne('checkout-heartbeat')}`],
@@ -86,7 +97,7 @@ Niyam:    ek baar mein EK badlaav, phir describe-alarms dobara.`,
         why: 'Heartbeat ka chup hona hi khabar hai. <b>notBreaching</b> ne missing data ko "theek" maan liya — outage mein bhi OK. Heartbeat alarm mein missing = <b>breaching</b>.' },
       { id: 'db-old-dimension', title: 'orders-db-cpu alarm ki dimension purane DB (orders-db-old) ki ho gayi',
         break: a => { def(a, 'orders-db-cpu').Dimensions = DB('orders-db-old'); },
-        fixed: a => reviewed(a, 'orders-db-cpu') && state(a, 'orders-db-cpu') === 'ALARM',
+        fixed: healthy, read: d => d?.MetricAlarms?.some(row => row.AlarmName === 'orders-db-cpu' && row.StateValue === 'ALARM'),
         verify: /^aws cloudwatch describe-alarms\b/, verifyText: 'describe-alarms dobara chalao',
         hints: [H1, 'orders-db-cpu INSUFFICIENT_DATA — usse data mil hi nahi raha, jabki get-metric-statistics orders-db ka 95% dikhata hai. Alarm ki Dimensions kis DB ki hain?',
           `${put('orders-db-cpu')}, phir ${descOne('orders-db-cpu')}`],
@@ -94,15 +105,15 @@ Niyam:    ek baar mein EK badlaav, phir describe-alarms dobara.`,
         why: 'Alarm ka naam sahi tha, par <b>dimension</b> purane DB ki — us metric mein data hi nahi, toh <b>INSUFFICIENT_DATA</b>. Naya DB aaye toh alarm ki dimension bhi badlo aur test karo.' },
       { id: 'actions-off', title: 'checkout-p99 alarm ke actions band (ActionsEnabled false) ho gaye',
         break: a => { def(a, 'checkout-p99').ActionsEnabled = false; },
-        fixed: a => def(a, 'checkout-p99').ActionsEnabled === true && reviewed(a, 'checkout-p99'),
+        fixed: healthy, read: d => d?.MetricAlarms?.some(row => row.AlarmName === 'checkout-p99' && row.StateValue === 'ALARM'),
         verify: /^aws cloudwatch describe-alarms\b/, verifyText: 'describe-alarms dobara chalao',
         hints: [H1, 'Teeno ALARM mein hain — par kisi ko page gaya? Har alarm ka ActionsEnabled aur AlarmActions padho.',
           `aws cloudwatch enable-alarm-actions --alarm-names checkout-p99, phir ${descOne('checkout-p99')}`],
         solution: ['cat runbook.md', desc, 'aws cloudwatch enable-alarm-actions --alarm-names checkout-p99', descOne('checkout-p99')],
-        why: 'Alarm <b>ALARM</b> mein tha, par <b>ActionsEnabled false</b> — SNS tak kuch gaya hi nahi. State aur notification alag saboot hain; maintenance ke baad actions wapas on karna runbook mein likho.' },
+        why: 'Alarm <b>ALARM</b> mein tha, par <b>ActionsEnabled false</b> — SNS tak kuch gaya hi nahi. State aur notification alag saboot hain; Actions on karne ke baad agli ALARM transition par SNS notification jayega.' },
       { id: 'threshold-99', title: 'orders-db-cpu ka threshold 80 se 99 ho gaya',
         break: a => { def(a, 'orders-db-cpu').Threshold = 99; },
-        fixed: a => reviewed(a, 'orders-db-cpu') && state(a, 'orders-db-cpu') === 'ALARM',
+        fixed: healthy, read: d => d?.MetricAlarms?.some(row => row.AlarmName === 'orders-db-cpu' && row.StateValue === 'ALARM'),
         verify: /^aws cloudwatch describe-alarms\b/, verifyText: 'describe-alarms dobara chalao',
         hints: [H1, 'orders-db-cpu OK, jabki DB CPU 95% par hai. Alarm kis number ke upar bajta hai?',
           `${put('orders-db-cpu')}, phir ${descOne('orders-db-cpu')}`],

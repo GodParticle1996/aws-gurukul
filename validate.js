@@ -570,12 +570,12 @@ for (const { s, S } of labStages) {
     let liveInc = 0;
     const m = AG.oncall.mission(sh => { liveInc = sh.inc; }, s.shift), orig = m.onTick;
     if (INC[0].fixed(m.account)) LP.push(`${S} — alert ${INC[0].id} shuru mein hi theek hai`);
-    m.onTick = (sim, print) => {
-      const before = sim.account.shift.inc; orig(sim, print);
+    m.onTick = (sim, print, succeeded) => {
+      const before = sim.account.shift.inc; orig(sim, print, succeeded);
       const k = sim.account.shift.inc;
       if (k !== before && !sim.account.shift.over && INC[k].fixed(sim.account, sim)) LP.push(`${S} — alert ${INC[k].id} aate hi pehle se theek hai (kuch seekhne ko nahi)`);
     };
-    const risky = (m.responses || []).filter(r => r.err).map(r => r.re);
+    const risky = (m.responses || []).filter(r => r.err && !r.when).map(r => r.re);
     (m.solution || []).forEach(c => { if (risky.some(re => re.test(c))) LP.push(`${S} — solution command khatarnaak regex se match: ${c}`); });
     const box = mkNode('div'); let won = false;
     AG.renderers.terminal(m, box, () => { won = true; });

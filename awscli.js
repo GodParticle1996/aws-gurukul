@@ -120,6 +120,43 @@ AG.albReachable = function (account, tg, instance, port) {
   });
 };
 
+// The change ticket permits only the load balancer group on the app port.
+AG.appPortScoped = (group, albGroup, port) => {
+  const rules = (group?.ingress || []).filter(r => r.protocol === '-1' ||
+    (r.protocol === 'tcp' && r.fromPort <= port && port <= r.toPort));
+  return rules.length > 0 && rules.every(r => r.sourceGroup === albGroup &&
+    r.protocol === 'tcp' && r.fromPort === port && r.toPort === port);
+};
+
+// Both queue exercises require a service grant restricted to one reviewed ARN.
+AG.scopedQueueGrant = (queue, service, source) => {
+  const rows = queue?.policy?.Statement || [];
+  const list = x => [].concat(x || []);
+  const match = (pattern, value) => typeof pattern === 'string' && new RegExp('^' +
+    pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$').test(value);
+  let allowed = false;
+  for (const row of rows) {
+    if (!list(row.Action).some(p => match(p.toLowerCase(), 'sqs:sendmessage')) ||
+        !list(row.Resource).some(p => match(p, queue.arn))) continue;
+    const conditions = Object.entries(row.Condition || {}).flatMap(([op, fields]) =>
+      Object.entries(fields).map(([key, values]) => ({ op, key: key.toLowerCase(), values: list(values) })));
+    const applies = conditions.every(({ op, key, values }) => {
+      const actual = key === 'aws:sourcearn' ? source : key === 'aws:sourceaccount' ? source.split(':')[4] : null;
+      return actual && values.some(v => op.endsWith('Like') ? match(v, actual) : v === actual);
+    });
+    const principals = list(row.Principal?.Service);
+    if (row.Effect === 'Deny') {
+      if (applies && (row.Principal === '*' || principals.includes(service) || list(row.Principal?.AWS).includes('*'))) return false;
+      continue;
+    }
+    if (row.Effect !== 'Allow') continue;
+    if (principals.length !== 1 || principals[0] !== service || row.Principal.AWS ||
+        !conditions.some(c => c.key === 'aws:sourcearn' && c.values.every(v => v === source))) return false;
+    if (applies) allowed = true;
+  }
+  return allowed;
+};
+
 // Ek target ki ALB health (describe-target-health, ASG ELB health, on-call/chaos probes sab yahi use karte hain).
 AG.targetHealth = function (account, tg, target) {
   if (target.draining) return { State: 'draining', Reason: 'Target.DeregistrationInProgress' };
@@ -342,7 +379,7 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
   });
 
   function print(kind, text) {
-    if (kind === 'ok' && stage.oncall) sim.readOutput = text;
+    if (kind === 'ok' && (stage.oncall || stage.checkedReads)) sim.readOutput = text;
     if (kind === 'err') commandError = String(text);
     const div = AG.el('div', 't-' + kind);
     div.textContent = text;
@@ -652,17 +689,41 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
 
   function exec(norm) {
     // mission-scripted overrides pehle
-    const args = stage.checkedReads ? tokenize(norm).toks : null;
+    const tokens = stage.checkedReads ? tokenize(norm).toks : null;
+    const args = !stage.labRegion && !stage.chaos ? tokens : tokens?.flatMap(token => {
+      const eq = token.startsWith('--') ? token.indexOf('=') : -1;
+      return eq < 0 ? [token] : [token.slice(0, eq), token.slice(eq + 1)];
+    });
     if (stage.checkedReads && !args) return print('err', 'Command ki quotes band karo.');
-    if (args) sim.readCommand = args.join(' ');
+    if (args) {
+      sim.readArgs = args;
+      sim.readCommand = args.join(' ');
+      if (stage.labRegion && args[0] === 'aws' && !['route53', 'iam', 'configure'].includes(args[1])) {
+        const region = args.includes('--region') ? args[args.indexOf('--region') + 1] : sim.account.region;
+        if (region !== stage.labRegion) return print('err', 'Lab resources are in ' + stage.labRegion);
+      }
+    }
     for (const r of sim.responses) {
       const m = (args ? args.join(' ') : norm).match(r.re);
       if (m && args) m.args = args;
       if (m && r.when && !r.when(sim, m)) continue;
       if (m) {
+        // Scripted AWS responses declare their supported flags just like native handlers.
+        if (args && r.options) {
+          const options = r.options.split(' ').concat(['region', 'no-cli-pager!', 'output']);
+          for (let i = 3; i < args.length; i++) {
+            const flag = args[i], option = options.find(x => '--' + x.replace(/[!*]$/, '') === flag);
+            if (!option) return print('err', 'aws: error: unsupported option in this lab: ' + flag);
+            if (option.endsWith('!')) continue;
+            if (!args[i + 1] || args[i + 1].startsWith('--')) return print('err', 'aws: error: missing value for ' + flag);
+            i++;
+            if (flag === '--output' && args[i] !== 'json') return print('err', 'Use --output json for this lab probe.');
+            if (option.endsWith('*')) while (args[i + 1] && !args[i + 1].startsWith('--')) i++;
+          }
+        }
         if (r.mutate) r.mutate(sim, m);
         const text = typeof r.out === 'function' ? r.out(sim, m) : r.out;
-        if (text) print(r.err ? 'err' : 'ok', text);
+        if (text) print(r.err || (stage.checkedReads && /^(An error occurred|aws: error:)/.test(text)) ? 'err' : 'ok', text);
         return;
       }
     }
@@ -1930,6 +1991,10 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
           }
           if (toks.includes('--dry-run') && toks.includes('--no-dry-run')) return print('err', 'aws: error: --dry-run and --no-dry-run are mutually exclusive');
           if (toks.includes('--dry-run')) return print('err', 'DryRunOperation: Request would have succeeded, but DryRun flag is set.');
+          if (adding && stage.ingressTrap) {
+            const trap = stage.ingressTrap(sg, rules);
+            if (trap) return print('err', trap.out(sim));
+          }
           sg.ingress = adding ? [...ingress, ...rules] : ingress.filter(r => !rules.some(x => same(r, x)));
           return resultJson({ Return: true });
         } else if (op === 'modify-instance-metadata-options') {
@@ -2194,9 +2259,18 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
           if (toks.includes('--db-instance-class')) {
             const cls = flag('db-instance-class');
             if (!cls || !/^db\.[a-z0-9]+\.[a-z0-9]+$/.test(cls)) return print('err', 'InvalidParameterValue: --db-instance-class must name a DB class, for example db.t3.micro');
+            if (stage.dbClasses && !stage.dbClasses.includes(cls)) return print('err', 'Simulator: is workload ki modeled DB classes: ' + stage.dbClasses.join(', '));
             pending.DBInstanceClass = cls;
           }
           if (!Object.keys(pending).length) return print('err', 'error: specify a supported modification, such as --multi-az --backup-retention-period 7');
+          // RDS applies the autoscaling ceiling independently of the maintenance window.
+          if (stage.immediateMaxStorage && pending.MaxAllocatedStorage !== undefined) {
+            if (maxStorage && maxStorage !== storage && maxStorage < Math.ceil(storage * 11 / 10))
+              return print('err', 'InvalidParameterValue: autoscaling maximum must be at least 10% above allocated storage');
+            r.maxStorage = maxStorage;
+            delete pending.MaxAllocatedStorage;
+            if (!Object.keys(pending).length) return print('ok', prettyJson({ DBInstance: dbJson(r) }));
+          }
           r.pending = pending; r.pendingApply = toks.includes('--apply-immediately') ? 'immediate' : 'maintenance';
           if (r.pendingApply === 'immediate') r.state = 'modifying';
           print('ok', prettyJson({ DBInstance: dbJson(r) }));
@@ -2492,10 +2566,11 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
                 }else body={results:records.map(processRecord)};
               }
             }catch(e){error=true;body={errorType:e.message.split(':')[0],errorMessage:e.message};}
-            const report={functionName:fn.name,revisionId:revision(target),executedVersion:target._version||qualifier||'$LATEST',body:clone(body),error,durationMs:duration};
+            const elapsed = stage.chaos && body?.errorType === 'Sandbox.Timedout' ? (target.timeout || 3) * 1000 : duration;
+            const report={functionName:fn.name,revisionId:revision(target),executedVersion:target._version||qualifier||'$LATEST',body:clone(body),error,durationMs:elapsed};
             (sim.downloads||(sim.downloads={}))[outfile]=report;fn.lastInvoke=clone(report);
             const logs=list('logGroups');let group=logs.find(g=>g.name==='/aws/lambda/'+fn.name);if(!group){group={name:'/aws/lambda/'+fn.name,events:[]};logs.push(group);}
-            group.events.push('START RequestId: '+requestId,...(error?[body.errorMessage]:[]),'REPORT RequestId: '+requestId+' Duration: '+duration.toFixed(2)+' ms Memory Size: '+target.memory+' MB (bounded benchmark fixture)');
+            group.events.push('START RequestId: '+requestId,...(error?[body.errorMessage]:[]),'REPORT RequestId: '+requestId+' Duration: '+elapsed.toFixed(2)+' ms Memory Size: '+target.memory+' MB (bounded benchmark fixture)');
             print('sys','In-memory response '+outfile+': '+JSON.stringify(body));
             return resultJson({StatusCode:200,...(error?{FunctionError:'Unhandled'}:{}),ExecutedVersion:report.executedVersion});
           }
@@ -2810,7 +2885,7 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
             checks().splice(checks().indexOf(h),1);(sim.account.dnsUsedHealthCallers||(sim.account.dnsUsedHealthCallers=[])).push(h.callerReference);return print('ok','');
           }
           if(op==='get-health-check-status') {
-            const h=hc(),cfg=h.config||{},healthy=cfg.Disabled|| (cfg.Inverted?!h.observedHealthy:h.observedHealthy);
+            const h=hc(),cfg=h.config||{},healthy=sim.account.dnsCheckerReports ? h.observedHealthy : cfg.Disabled || (cfg.Inverted ? !h.observedHealthy : h.observedHealthy);
             return resultJson({HealthCheckObservations:[{Region:'ap-south-1',IPAddress:'192.0.2.53',StatusReport:{Status:healthy?'Success: HTTP Status Code: 200 (mission fixture)':'Failure: HTTP connection failed (mission fixture)',CheckedTime:'2026-01-01T00:00:00Z'}}]});
           }
           if(op==='test-dns-answer') {
@@ -3115,9 +3190,13 @@ AG.renderers.terminal = function renderTerminal(stage, arena, onDone) {
             change.healthCheckPort = port;
           }
           if (toks.includes('--matcher')) {
-            const m = (flag('matcher') || '').match(/^HttpCode=(\d{3})(?:-(\d{3}))?$/);
-            if (!m || Number(m[1]) < 200 || Number(m[1]) > 499 || (m[2] && (Number(m[2]) < Number(m[1]) || Number(m[2]) > 499))) return print('err', 'ValidationError: this HTTP matcher subset accepts HttpCode=200 or HttpCode=200-299');
-            change.matcher = m[1] + (m[2] ? '-' + m[2] : '');
+            const match = /^HttpCode=(.+)$/.exec(flag('matcher') || '');
+            const validCode = part => {
+              const range = /^(\d{3})(?:-(\d{3}))?$/.exec(part);
+              return range && +range[1] >= 200 && +(range[2] || range[1]) <= 499 && +(range[2] || range[1]) >= +range[1];
+            };
+            if (!match || !match[1].split(',').every(validCode)) return print('err', 'ValidationError: HTTP matcher needs codes or ranges from 200 to 499');
+            change.matcher = match[1];
           }
           if (!Object.keys(change).length) return print('err', 'error: specify supported health-check settings such as --health-check-path /healthz');
           Object.assign(tg, change); return resultJson({ TargetGroups: [jsonTG(tg)] });
