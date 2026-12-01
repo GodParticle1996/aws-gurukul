@@ -38,7 +38,9 @@ AG.asli = (() => {
   }
 
   /* ---------- hub ---------- */
+  let navToken = 0;   // purana (slow) await nayi screen ko overwrite na kare
   async function show() {
+    const token = ++navToken;
     AG.session = null; AG.nav.set('asli');
     appEl.innerHTML = '';
     const p = el('section', 'panel asli-hub');
@@ -49,6 +51,7 @@ AG.asli = (() => {
     p.appendChild(pill);
     appEl.appendChild(p); window.scrollTo(0, 0);
     const st = await status();
+    if (token !== navToken) return;
     if (!st) { pill.textContent = '🔴 Emulator nahi mila'; p.appendChild(setupCard()); }
     else {
       const regions = Object.entries(st.regions).map(([r, v]) => (v.up ? '🟢 ' : '🔴 ') + r).join(' · ');
@@ -74,15 +77,26 @@ AG.asli = (() => {
   async function open(id) {
     const lab = AG.asliLabs.find(l => l.id === id);
     if (!lab) return show();
+    const token = ++navToken;
     const st = await status();
+    if (token !== navToken) return;
     if (!st) return show();
     AG.session = null; AG.nav.set('asli/' + id);
     appEl.innerHTML = '';
     const pr = progress(id);
-    const vars = {};
+    // Reload: wahi emulator run hai (account wahi) toh wahin se chalo, warna shuru se.
+    let resumeNote = '';
+    if (pr.step >= lab.steps.length) pr.step = 0;
+    if (pr.step > 0 && pr.run !== st.run) { pr.step = 0; resumeNote = 'Emulator naya hai (purana account mit gaya), isliye lab shuru se.'; }
+    if (pr.step === 0) { delete pr.vars; delete pr.run; }
+    AG.saveState();
+    const vars = Object.assign({}, pr.vars || {});
     const page = el('section', 'panel asli-lab');
     const back = el('button', 'btn small ghost', '← Asli AWS'); back.onclick = () => show();
-    page.append(back, el('h2', '', lab.icon + ' ' + lab.title), el('p', 'asli-story', lab.story));
+    const restart = el('button', 'btn small ghost', '↺ Lab shuru se');
+    restart.onclick = () => { pr.step = 0; delete pr.vars; delete pr.run; AG.saveState(); open(id); };
+    const top = el('div', 'btnrow'); top.append(back, restart);
+    page.append(top, el('h2', '', lab.icon + ' ' + lab.title), el('p', 'asli-story', lab.story));
     const dots = el('div', 'asli-dots');
     const stepBox = el('div', 'asli-step');
     const varBox = el('div', 'asli-vars');
@@ -128,8 +142,20 @@ AG.asli = (() => {
       print('t-cmd', cmd);
       if (cmd === 'clear') { out.innerHTML = ''; return; }
       if (cmd === 'vars') { Object.entries(vars).forEach(([k, v]) => print('t-sys', '$' + k + ' = ' + v)); return; }
+      const fileCmd = cmd.match(/^(edit|cat)\s+(\S+)$/);
+      if (cmd === 'ls') {
+        const r = await call('file', { lab: id, list: true }).catch(() => ({ files: [] }));
+        print('t-ok', r.files.length ? r.files.join('  ') : '(lab folder khaali hai)'); return;
+      }
+      if (fileCmd) {
+        const r = await call('file', { lab: id, name: fileCmd[2] }).catch(e => ({ error: e.message }));
+        if (r.error) { print('t-err', r.error); return; }
+        if (fileCmd[1] === 'cat') { print(r.content == null ? 't-err' : 't-ok', r.content == null ? 'File nahi mili: ' + fileCmd[2] : r.content); return; }
+        return openEditor(fileCmd[2], r.content || '');
+      }
       if (cmd === 'help') {
         print('t-sys', "Asli AWS CLI chalta hai (aws ...). Shell nahi hai: | ; > kaam nahi karte — '--query' aur '--output text' use karo.");
+        print('t-sys', "'ls' · 'cat file.json' · 'edit file.json' = lab folder ki files. Command mein file://file.json likho.");
         print('t-sys', "'vars' = lab ke variables · 'clear' = screen saaf · upar/neeche tir = purane commands.");
         return;
       }
@@ -145,6 +171,23 @@ AG.asli = (() => {
       running = false; input.disabled = false; input.focus();
       const seen = cmd + ' ' + expand(cmd);
       listeners.slice().forEach(fn => fn(seen, r));
+    }
+    function openEditor(name, content) {
+      page.querySelector('.asli-file')?.remove();
+      const box = el('div', 'asli-file');
+      const ta = el('textarea', 'asli-editor'); ta.value = content; ta.spellcheck = false;
+      ta.rows = Math.min(22, Math.max(6, content.split('\n').length + 2));
+      ta.setAttribute('aria-label', name);
+      const save = el('button', 'btn', 'Save ' + name), cancel = el('button', 'btn ghost', 'Band karo');
+      save.onclick = async () => {
+        const r = await call('file', { lab: id, name, content: ta.value }).catch(e => ({ error: e.message }));
+        print(r.error ? 't-err' : 't-sys', r.error || name + ' save ho gaya (' + ta.value.length + ' akshar).');
+        if (!r.error) { box.remove(); input.focus(); }
+      };
+      cancel.onclick = () => { box.remove(); input.focus(); };
+      const row = el('div', 'btnrow'); row.append(save, cancel);
+      box.append(el('b', '', '📝 ' + name), ta, row);
+      term.after(box); ta.focus();
     }
     input.addEventListener('keydown', e => {
       if (e.key === 'Enter') { const v = input.value; input.value = ''; run(v); }
@@ -177,16 +220,18 @@ AG.asli = (() => {
       }
       if (res.verdict) box.appendChild(el('p', res.ok ? 'asli-ok' : 'asli-bad', res.verdict));
     }
-    async function action(name, input, box, btn) {
+    async function action(name, input, box, btn, fresh) {
       btn.disabled = true; const old = btn.textContent; btn.textContent = 'Ruko…';
       let res;
       try {
-        const r = await call('lab/' + id + '/' + name, { input });
+        const r = await call('lab/' + id + '/' + name, { input, fresh: !!fresh });
+        if (r.run) { pr.run = r.run; AG.saveState(); }
+        if (fresh && r.ok) print('t-sys', '— emulator saaf kiya (naya account) —');
         res = r.ok ? (r.result || {}) : { ok: false, verdict: 'Lab script error: ' + r.error };
       } catch (e) { res = { ok: false, verdict: 'Bridge se baat nahi hui.' }; }
       btn.disabled = false; btn.textContent = old;
       (res.log || []).forEach(line => print('t-sys', line));
-      if (res.vars) { Object.assign(vars, res.vars); showVars(); }
+      if (res.vars) { Object.assign(vars, res.vars); pr.vars = Object.assign({}, vars); AG.saveState(); showVars(); }
       return res;
     }
     function optionsBox(step, onPick) {
@@ -197,6 +242,17 @@ AG.asli = (() => {
         box.appendChild(b);
       });
       return box;
+    }
+    // expect condition: 'ok' · 'empty' (koi Messages/Items nahi) · 'has:<text>' · 'hasnt:<text>' · 'err:<text>'
+    function meets(conds, r) {
+      return conds.every(c => {
+        if (c === 'ok') return r.code === 0;
+        if (c === 'empty') return r.code === 0 && !/"(Messages|Items)"\s*:\s*\[\s*\{/.test(r.stdout);
+        if (c.startsWith('has:')) return r.code === 0 && r.stdout.includes(c.slice(4));
+        if (c.startsWith('hasnt:')) return r.code === 0 && !r.stdout.includes(c.slice(6));
+        if (c.startsWith('err:')) return r.code !== 0 && r.stderr.includes(c.slice(4));
+        return false;
+      });
     }
     function reveal(step, picked, box) {
       const right = picked === step.answer;
@@ -225,10 +281,8 @@ AG.asli = (() => {
       if (step.kind === 'setup') {
         const b = el('button', 'btn', step.button || 'Lab account taiyaar karo');
         b.onclick = async () => {
-          b.disabled = true;
-          try { await call('reset', { lab: id }); } catch {}
-          print('t-sys', '— emulator saaf kiya (naya account) —');
-          const res = await action('setup', {}, box, b);
+          const fresh = step.reset !== false;
+          const res = await action(step.action || 'setup', {}, box, b, fresh);
           if (res.ok === false) { checkList(box, res); return; }
           b.remove();
           if (res.note) box.appendChild(el('p', 'asli-why', res.note));
@@ -239,18 +293,22 @@ AG.asli = (() => {
         box.appendChild(optionsBox(step, (picked, opts) => {
           if (step.kind === 'quiz' || !step.run) { box.appendChild(reveal(step, picked, opts)); return nextBtn(box); }
           const re = new RegExp(step.run.match);
-          let left = step.run.times || 1;
+          const want = step.run.expect || [{ want: ['ok'] }];
+          let at = 0;
           const doIt = el('div', 'asli-run');
           doIt.append(el('span', '', (step.run.say || 'Ab chalao aur output dekho:') + ' '), el('code', '', step.run.cmd));
           const paste = el('button', 'btn small ghost', 'Terminal mein daalo');
           paste.onclick = () => { input.value = step.run.cmd; input.focus(); };
           doIt.appendChild(paste);
-          if (left > 1) doIt.appendChild(el('span', 'muted', ` (${left} baar)`));
           box.appendChild(doIt);
           listeners.push((cmd, r) => {
-            if (left <= 0 || !re.test(cmd) || (r.code !== 0 && !step.run.allowError)) return;
-            if (step.run.needOutput && !r.stdout.trim()) { print('t-hint', '💡 ' + (step.run.emptyHint || 'Khaali aaya — thoda ruk kar dobara chalao.')); return; }
-            if (--left > 0) { doIt.lastChild.textContent = ` (${left} baar aur)`; return; }
+            if (at >= want.length || !re.test(cmd)) return;
+            if (!meets(want[at].want, r)) {
+              if (r.code === 0 && want[at].miss) print('t-hint', '💡 ' + want[at].miss);
+              return;
+            }
+            if (want[at].ok) print('t-hint', '✓ ' + want[at].ok);
+            if (++at < want.length) return;
             box.appendChild(reveal(step, picked, opts));
             nextBtn(box);
           });
@@ -299,16 +357,18 @@ AG.asli = (() => {
       box.appendChild(row);
       stepBox.appendChild(box);
     }
-    // Lab beech mein chhoda tha? Account naya hai (emulator restart par data mitta hai), toh setup se shuru karo.
-    if (pr.step > 0 && pr.step < lab.steps.length) { pr.step = 0; AG.saveState(); }
-    if (pr.step >= lab.steps.length) pr.step = 0;
+    if (resumeNote) print('t-sys', resumeNote);
+    else if (pr.step > 0) print('t-sys', 'Wahin se shuru jahan chhoda tha (step ' + (pr.step + 1) + ').');
+    showVars();
     draw();
   }
 
   function valid(saved) {
     const rec = v => v && typeof v === 'object' && !Array.isArray(v);
     return rec(saved) && Object.keys(saved).length <= 64 && Object.values(saved).every(v =>
-      rec(v) && Object.keys(v).every(k => ['step', 'done', 'code'].includes(k)) &&
+      rec(v) && Object.keys(v).every(k => ['step', 'done', 'code', 'run', 'vars'].includes(k)) &&
+      (v.run === undefined || (typeof v.run === 'string' && v.run.length <= 20)) &&
+      (v.vars === undefined || (rec(v.vars) && Object.keys(v.vars).length <= 24 && Object.values(v.vars).every(x => typeof x === 'string' && x.length <= 600))) &&
       Number.isInteger(v.step) && v.step >= 0 && v.step <= 64 && typeof v.done === 'boolean' &&
       (v.code === undefined || (rec(v.code) && Object.values(v.code).every(c => typeof c === 'string' && c.length <= 20000))));
   }

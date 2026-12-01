@@ -19,8 +19,8 @@ module.exports = {
     const dlqArn = (await attrs(ctx, dlq.QueueUrl)).QueueArn;
     const redrive = JSON.stringify({ deadLetterTargetArn: dlqArn, maxReceiveCount: '3' });
     const main = await step(['sqs', 'create-queue', '--queue-name', Q, '--attributes',
-      JSON.stringify({ VisibilityTimeout: '15', RedrivePolicy: redrive })],
-    `sqs create-queue --queue-name ${Q} --attributes VisibilityTimeout=15,RedrivePolicy={maxReceiveCount:3 → ${DLQ}}`);
+      JSON.stringify({ VisibilityTimeout: '15', ReceiveMessageWaitTimeSeconds: '2', RedrivePolicy: redrive })],
+    `sqs create-queue --queue-name ${Q} --attributes VisibilityTimeout=15,ReceiveMessageWaitTimeSeconds=2,RedrivePolicy={maxReceiveCount:3 → ${DLQ}}`);
     await step(['sqs', 'send-message', '--queue-url', main.QueueUrl, '--message-body',
       JSON.stringify({ orderId: '1042', amount: 1499, pincode: '00000' })], `sqs send-message --queue-url $ORDERS --message-body '{"orderId":"1042",...}'`);
     return { ok: true, log, vars: { ORDERS: main.QueueUrl, DLQ: dlq.QueueUrl, DLQ_ARN: dlqArn },
@@ -30,17 +30,18 @@ module.exports = {
   async fixVisibility(ctx) {
     const u = await urls(ctx);
     const a = await attrs(ctx, u.ORDERS);
+    const dlqArn = (await attrs(ctx, u.DLQ)).QueueArn;
     const vt = Number(a.VisibilityTimeout);
     let rp = {};
     try { rp = JSON.parse(a.RedrivePolicy || '{}'); } catch {}
     const checks = [
       { name: 'Visibility timeout ≥ 60 second', ok: vt >= 60, detail: 'abhi ' + vt + ' s' },
-      { name: 'Visibility timeout ≤ 15 minute (bahut lamba = crash ke baad order der se lautega)', ok: vt <= 900, detail: vt + ' s' },
-      { name: 'DLQ redrive abhi bhi laga hai (maxReceiveCount 3)', ok: String(rp.maxReceiveCount) === '3' && /orders-dlq$/.test(rp.deadLetterTargetArn || ''),
+      { name: 'Visibility timeout ≤ 900 second (is lab ki hadd: bahut lamba = crash ke baad order der se lautega)', ok: vt <= 900, detail: vt + ' s' },
+      { name: 'DLQ redrive abhi bhi laga hai (maxReceiveCount 3)', ok: String(rp.maxReceiveCount) === '3' && rp.deadLetterTargetArn === dlqArn,
         detail: a.RedrivePolicy ? 'maxReceiveCount ' + rp.maxReceiveCount : 'RedrivePolicy gayab!' },
     ];
     const ok = checks.every(c => c.ok);
-    return { ok, checks, verdict: ok ? 'Ab 40 second ka kaam chalte waqt order kisi doosre worker ko nahi dikhega.' :
+    return { ok, checks, verdict: ok ? '40 second ke kaam ke beech jaldi retry ka risk ghat gaya. Payment dobara aaye toh bhi order ID se pehle hua charge check karo.' :
       'Abhi theek nahi. Upar laal line dekho.' };
   },
 
@@ -53,6 +54,6 @@ module.exports = {
       { name: 'DLQ retention main queue se lambi', ok: dr > mr, detail: 'main ' + (mr / 86400).toFixed(1) + ' din' },
     ];
     const ok = checks.every(c => c.ok);
-    return { ok, checks, verdict: ok ? 'DLQ mein order 14 din tak jaanch ke liye rahega.' : 'Abhi theek nahi.' };
+    return { ok, checks, verdict: ok ? 'Ab order pehli baar bheje jaane ke 14 din baad tak rahega (source queue mein bita waqt bhi gina jaata hai).' : 'Abhi theek nahi.' };
   },
 };

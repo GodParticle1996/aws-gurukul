@@ -20,6 +20,7 @@ const path = require('path');
 const { spawn, execFile } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
+const ROOT_REAL = fs.realpathSync(ROOT);
 const HERE = __dirname;
 const BRIDGE_PORT = Number(process.env.ASLI_PORT || 8791);
 const REGION = process.env.ASLI_REGION || 'ap-south-1';
@@ -36,6 +37,8 @@ const MAX_OUT = 200 * 1024;
 
 /* ---------------- emulator processes ---------------- */
 const emus = {};   // region -> { proc, port, up }
+let RUN = newRun();   // har naye (saaf) account ka id — browser isse resume karta hai
+function newRun() { return Math.random().toString(36).slice(2, 10); }
 
 function credDir(port) { return path.join(EMU_HOME, '.aws', 'emulator', String(port)); }
 
@@ -67,7 +70,7 @@ async function startEmu(region) {
   });
   for (let i = 0; i < 60; i++) {
     if (proc.exitCode !== null) throw new Error('Emulator start nahi hua: ' + err.trim().slice(-300));
-    if (await health(port)) { emus[region].up = true; return; }
+    if (await health(port)) { writeCliConfig(region); emus[region].up = true; return; }
     await new Promise(r => setTimeout(r, 250));
   }
   throw new Error('Emulator 15 second mein healthy nahi hua.');
@@ -88,6 +91,7 @@ function stopEmu(region) {
 /* Region down drill: ek region ka emulator band (state bhi chali jaati hai — asli outage jaisa). */
 async function resetAll() {
   for (const r of Object.keys(REGIONS)) { await stopEmu(r); await startEmu(r); }
+  RUN = newRun();
 }
 
 /* ---------------- aws CLI runner ---------------- */
@@ -111,17 +115,31 @@ function tokenize(line) {
   return out;
 }
 
-const BLOCKED = ['--endpoint-url', '--profile', '--ca-bundle', '--no-verify-ssl'];
+// Bridge khud set karta hai, ya file/network/debug ka raasta kholte hain.
+const BLOCKED = ['--endpoint-url', '--profile', '--ca-bundle', '--no-verify-ssl', '--debug', '--cli-input-json',
+  '--cli-input-yaml', '--cli-binary-format'];
+// In flags ki value '/' se shuru ho sakti hai (naam/prefix/query), local path nahi.
+const SLASH_OK = ['--name', '--names', '--path', '--prefix', '--key', '--log-group-name', '--log-group-name-prefix', '--query',
+  '--parameter-filters', '--message', '--message-body', '--message-attributes', '--attributes', '--attribute-value', '--item',
+  '--key-condition-expression', '--filter-expression', '--expression-attribute-values', '--expression-attribute-names'];
+const LOCAL_FILE = /^[\w][\w.-]{0,39}$/;
 function checkArgs(argv) {
   if (argv[0] !== 'aws') throw new Error("Yahan sirf 'aws ...' commands chalte hain.");
-  if (argv[1] === 'configure') throw new Error('aws configure ki zaroorat nahi — bridge emulator ke credentials khud deta hai.');
-  for (const a of argv) {
-    const flag = a.split('=')[0];
-    if (BLOCKED.includes(flag)) throw new Error(`${flag} bridge khud set karta hai; yeh flag hatao.`);
-    const file = a.match(/^fileb?:\/\/(.*)$/);
-    const p = file ? file[1] : a;
-    if ((file || argv[1] === 's3') && (p.startsWith('/') || p.startsWith('~') || p.split(/[\\/]/).includes('..')))
-      throw new Error('Local file sirf lab folder ke andar ka naam ho sakta hai (jaise file://policy.json).');
+  const words = argv.slice(1).filter(a => !a.startsWith('-'));
+  if (words[0] === 'configure') throw new Error('aws configure ki zaroorat nahi — bridge emulator ke credentials khud deta hai.');
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    const isFlag = a.startsWith('--');
+    const flag = isFlag ? a.split('=')[0] : null;
+    if (flag && BLOCKED.includes(flag)) throw new Error(`${flag} yahan band hai (bridge endpoint, credentials aur files khud sambhalta hai).`);
+    for (const m of a.matchAll(/fileb?:\/\/([^\s"',}\]]*)/g)) {
+      if (!LOCAL_FILE.test(m[1])) throw new Error('Local file sirf lab folder ka saada naam ho sakta hai (jaise file://policy.json).');
+    }
+    const value = isFlag ? (a.includes('=') ? a.slice(a.indexOf('=') + 1) : '') : a;
+    const owner = isFlag ? flag : (argv[i - 1] || '').startsWith('--') ? argv[i - 1].split('=')[0] : null;
+    if (SLASH_OK.includes(owner)) continue;
+    if (/^[/~]/.test(value) || /(^|[\\/])\.\.([\\/]|$)/.test(value))
+      throw new Error('Local path sirf lab folder ke andar ka saada naam ho sakta hai (jaise ./order.json).');
   }
 }
 
@@ -132,6 +150,17 @@ function regionOf(argv) {
   return r;
 }
 
+// Apni CLI config: region, CA, aur URL wale parameter ko fetch karna BAND (cli_follow_urlparam = false).
+function writeCliConfig(region) {
+  const port = REGIONS[region], dir = path.join(WORK, 'cli'), file = path.join(dir, port + '.config');
+  fs.mkdirSync(dir, { recursive: true });
+  try { fs.chmodSync(file, 0o600); } catch {}
+  fs.writeFileSync(file, `[default]\nregion = ${region}\nca_bundle = ${path.join(credDir(port), 'ca.pem')}\n` +
+    'cli_follow_urlparam = false\ns3 =\n  signature_version = s3v4\n');
+  fs.chmodSync(file, 0o444);
+  return file;
+}
+
 function cliEnv(region) {
   const port = REGIONS[region], dir = credDir(port);
   const env = {};
@@ -140,7 +169,7 @@ function cliEnv(region) {
     HOME: EMU_HOME,
     AWS_ENDPOINT_URL: `https://127.0.0.1:${port}`,
     AWS_SHARED_CREDENTIALS_FILE: path.join(dir, 'emulator_credentials'),
-    AWS_CONFIG_FILE: path.join(dir, 'config'),
+    AWS_CONFIG_FILE: path.join(WORK, 'cli', port + '.config'),
     AWS_CA_BUNDLE: path.join(dir, 'ca.pem'),
     AWS_EC2_METADATA_DISABLED: 'true',
     AWS_DISABLE_HOST_PREFIX_INJECTION: 'true',
@@ -209,8 +238,10 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
   '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.md': 'text/markdown; charset=utf-8', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json', '.txt': 'text/plain' };
 
+const SAFE_HEADERS = { 'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff' };
+
 function sendJson(res, status, obj) {
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...SAFE_HEADERS });
   res.end(JSON.stringify(obj));
 }
 
@@ -220,19 +251,23 @@ function serveStatic(req, res) {
   if (rel.endsWith('/')) rel += 'index.html';
   const parts = rel.split('/').filter(Boolean);
   // dotfiles (.emulator, .venv, .work, .git) aur node_modules kabhi serve nahi
-  if (parts.some(p => p.startsWith('.') || p === 'node_modules')) { res.writeHead(404); return res.end('not found'); }
-  const file = path.join(ROOT, ...parts);
-  if (!file.startsWith(ROOT + path.sep)) { res.writeHead(404); return res.end(); }
-  fs.stat(file, (err, st) => {
-    if (err || !st.isFile()) { res.writeHead(404); return res.end('not found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
-    fs.createReadStream(file).pipe(res);
+  if (parts.some(p => p.startsWith('.') || p === 'node_modules')) { res.writeHead(404, SAFE_HEADERS); return res.end('not found'); }
+  const notFound = () => { res.writeHead(404, SAFE_HEADERS); res.end('not found'); };
+  // symlink ho toh asli target bhi repo ke andar aur dotfile ke bahar hona chahiye
+  fs.realpath(path.join(ROOT, ...parts), (err, file) => {
+    if (err || !file.startsWith(ROOT_REAL + path.sep)) return notFound();
+    if (path.relative(ROOT_REAL, file).split(path.sep).some(p => p.startsWith('.') || p === 'node_modules')) return notFound();
+    fs.stat(file, (e, st) => {
+      if (e || !st.isFile()) return notFound();
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...SAFE_HEADERS });
+      fs.createReadStream(file).pipe(res);
+    });
   });
 }
 
+const OK_HOSTS = [`127.0.0.1:${BRIDGE_PORT}`, `localhost:${BRIDGE_PORT}`];
 function apiAllowed(req) {
-  const okHosts = [`127.0.0.1:${BRIDGE_PORT}`, `localhost:${BRIDGE_PORT}`];
-  if (!okHosts.includes(req.headers.host)) return false;               // DNS rebinding se bachav
+  const okHosts = OK_HOSTS;
   if (req.headers['x-asli'] !== '1') return false;                      // custom header = CORS preflight; hum allow nahi karte
   const origin = req.headers.origin;
   if (origin && !okHosts.map(h => 'http://' + h).includes(origin)) return false;
@@ -250,15 +285,19 @@ function readBody(req) {
 let busy = Promise.resolve();   // ek waqt par ek kaam — output gadbad na ho
 function serial(fn) { const p = busy.then(fn, fn); busy = p.catch(() => {}); return p; }
 
+let CLI_VERSION;
 async function cliVersion() {
-  return new Promise(r => execFile(AWS_BIN, ['--version'], { timeout: 10000 }, (e, o, s) => r(e ? null : (o || s).trim())));
+  if (CLI_VERSION !== undefined) return CLI_VERSION;
+  CLI_VERSION = await new Promise(r => execFile(AWS_BIN, ['--version'], { timeout: 10000, env: { PATH: process.env.PATH, HOME: EMU_HOME } },
+    (e, o, s) => r(e ? null : (o || s).trim())));
+  return CLI_VERSION;
 }
 
 async function api(req, res, route) {
   if (route === 'status' && req.method === 'GET') {
     const regions = {};
     for (const [r, port] of Object.entries(REGIONS)) regions[r] = { port, up: !!emus[r]?.up && await health(port) };
-    return sendJson(res, 200, { bridge: 1, region: REGION, regions, cli: await cliVersion(),
+    return sendJson(res, 200, { bridge: 1, run: RUN, region: REGION, regions, cli: await cliVersion(),
       labs: fs.existsSync(LABS) ? fs.readdirSync(LABS).filter(f => f.endsWith('.cjs')).map(f => f.slice(0, -4)) : [] });
   }
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST chahiye' });
@@ -277,13 +316,32 @@ async function api(req, res, route) {
     });
     return sendJson(res, 200, { ok: true });
   }
-  const m = route.match(/^lab\/([a-z0-9-]{1,40})\/([a-zA-Z]{1,30})$/);
+  if (route === 'file') {
+    // Lab folder ki chhoti text files: terminal ke edit/cat/ls ke liye. Sirf saade naam, sirf lab folder.
+    const dir = labDir(body.lab);
+    if (body.list) return sendJson(res, 200, { files: fs.readdirSync(dir).filter(f => fs.statSync(path.join(dir, f)).isFile()) });
+    if (typeof body.name !== 'string' || !/^[\w][\w.-]{0,39}$/.test(body.name)) return sendJson(res, 400, { error: 'File ka naam saada rakho (jaise policy.json)' });
+    const file = path.join(dir, body.name);
+    if (typeof body.content === 'string') {
+      if (body.content.length > 32 * 1024) return sendJson(res, 400, { error: 'File bahut badi hai' });
+      fs.writeFileSync(file, body.content); return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 200, { content: fs.existsSync(file) ? fs.readFileSync(file, 'utf8').slice(0, 32 * 1024) : null });
+  }
+  const m = route.match(/^lab\/([a-z0-9-]{1,40})\/([a-zA-Z][a-zA-Z0-9]{0,29})$/);
   if (m) {
     const mod = loadLab(m[1]);
     if (!mod || !Object.hasOwn(mod, m[2]) || typeof mod[m[2]] !== 'function') return sendJson(res, 404, { error: 'lab action nahi mila' });
     try {
-      const out = await serial(() => mod[m[2]](labCtx(m[1]), body.input || {}));
-      return sendJson(res, 200, { ok: true, result: out ?? null });
+      // fresh = saaf account + setup ek hi serial kaam mein (do tabs beech mein na ghusein)
+      const out = await serial(async () => {
+        if (body.fresh) {
+          await resetAll();
+          fs.rmSync(labDir(m[1]), { recursive: true, force: true });
+        }
+        return mod[m[2]](labCtx(m[1]), body.input || {});
+      });
+      return sendJson(res, 200, { ok: true, run: RUN, result: out ?? null });
     } catch (e) {
       return sendJson(res, 200, { ok: false, error: e.message, stderr: e.result?.stderr });
     }
@@ -293,6 +351,8 @@ async function api(req, res, route) {
 
 const server = http.createServer((req, res) => {
   const url = req.url || '/';
+  // DNS rebinding se bachav: har request (static bhi) sirf apne Host naam par
+  if (!OK_HOSTS.includes(req.headers.host)) { res.writeHead(403, SAFE_HEADERS); return res.end('forbidden'); }
   if (url.startsWith('/asli/api/')) {
     if (!apiAllowed(req)) return sendJson(res, 403, { error: 'forbidden' });
     const route = url.slice('/asli/api/'.length).split('?')[0];

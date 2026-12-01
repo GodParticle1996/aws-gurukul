@@ -1330,3 +1330,5 @@ pre {
 .asli-score tr.good td:last-child { color: var(--good); }
 .asli-score tr.bad td:last-child { color: var(--bad); }
 .asli-lab .terminal { margin-top: 6px; }
+.asli-file { background: var(--panel2); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin-top: 10px; }
+.asli-file b { display: block; margin-bottom: 6px; color: var(--gold); }
