@@ -126,6 +126,9 @@ const OPERATIONS = {
   dynamodb: 'list-tables create-table update-table delete-table describe-table describe-time-to-live scan query get-item put-item delete-item batch-write-item',
   lambda: 'list-functions get-function get-function-configuration create-function update-function-code invoke list-event-source-mappings get-event-source-mapping create-event-source-mapping update-event-source-mapping delete-event-source-mapping',
   logs: 'describe-log-groups describe-log-streams get-log-events filter-log-events',
+  events: 'list-event-buses describe-event-bus create-event-bus list-rules describe-rule put-rule enable-rule disable-rule list-targets-by-rule put-targets remove-targets put-events test-event-pattern list-archives describe-archive create-archive start-replay describe-replay list-replays',
+  stepfunctions: 'list-state-machines describe-state-machine create-state-machine update-state-machine start-execution describe-execution list-executions get-execution-history',
+  cloudwatch: 'list-metrics get-metric-statistics put-metric-alarm describe-alarms describe-alarm-history delete-alarms',
   ssm: 'get-parameter', sts: 'get-caller-identity',
 };
 const OPTIONS = new Set(('region output query queue-url queue-name queue-name-prefix name topic-arn subscription-arn protocol notification-endpoint ' +
@@ -134,9 +137,15 @@ const OPTIONS = new Set(('region output query queue-url queue-name queue-name-pr
   'projection-expression filter-expression expression-attribute-names expression-attribute-values exclusive-start-key request-items limit role role-name ' +
   'assume-role-policy-document policy-name policy-document policy-arn version-id function-name function-response-types event-source-arn batch-size uuid ' +
   'timeout handler runtime zip-file payload invocation-type log-type maximum-batching-window-in-seconds log-group-name log-group-name-prefix log-stream-name filter-pattern ' +
-  'index-name key-condition-expression max-items page-size starting-token return-consumed-capacity').split(' '));
-const SWITCHES = new Set(['--consistent-read', '--enabled', '--no-enabled', '--no-paginate', '--scan-index-forward', '--no-scan-index-forward']);
-const LISTS = new Set(['attribute-names', 'attribute-definitions', 'key-schema', 'entries', 'function-response-types']);
+  'index-name key-condition-expression max-items page-size starting-token return-consumed-capacity ' +
+  'event-bus-name rule name-prefix event-pattern event targets ids archive-name event-source-arn retention-days replay-name ' +
+  'event-start-time event-end-time destination state description state-machine-arn definition role-arn execution-arn input ' +
+  'status-filter max-results namespace metric-name dimensions statistic statistics period evaluation-periods datapoints-to-alarm ' +
+  'threshold comparison-operator treat-missing-data alarm-actions ok-actions alarm-name alarm-names alarm-name-prefix start-time ' +
+  'end-time state-value history-item-type').split(' '));
+const SWITCHES = new Set(['--consistent-read', '--enabled', '--no-enabled', '--no-paginate', '--scan-index-forward', '--no-scan-index-forward', '--reverse-order', '--include-execution-data']);
+const LISTS = new Set(['attribute-names', 'attribute-definitions', 'key-schema', 'entries', 'function-response-types', 'targets', 'ids',
+  'dimensions', 'statistics', 'alarm-actions', 'ok-actions', 'alarm-names']);
 const LOCAL_FILE = /^[\w][\w.-]{0,39}$/;
 function localFile(dir, name) {
   if (!LOCAL_FILE.test(name)) throw new Error('File ka naam saada rakho, jaise out.json.');
