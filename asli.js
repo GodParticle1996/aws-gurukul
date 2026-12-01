@@ -25,7 +25,7 @@ AG.asli = (() => {
       headers: { 'X-Asli': '1', 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!res.ok) throw new Error('bridge ' + res.status);
+    if (!res.ok) throw new Error((await res.json()).error || 'bridge ' + res.status);
     return res.json();
   }
   async function status() {
@@ -60,7 +60,7 @@ AG.asli = (() => {
     const p = el('section', 'panel asli-hub');
     const home = el('button', 'btn small ghost', '← Home'); home.onclick = () => showHome();
     p.append(home, el('h2', '', '🧪 Asli AWS'),
-      el('p', '', 'Asli AWS API par haath se karo: pehle socho, phir command chalao, aur dekho asli AWS kya kehta hai.'));
+      el('p', '', 'Local AWS Emulator par pehle andaaza lagao, phir command chala kar jawab dekho.'));
     const pill = el('p', 'asli-pill', 'Emulator dhoondh rahe hain…');
     p.appendChild(pill);
     appEl.appendChild(p); window.scrollTo(0, 0);
@@ -101,14 +101,18 @@ AG.asli = (() => {
     // Reload: wahi emulator run hai (account wahi) toh wahin se chalo, warna shuru se.
     let resumeNote = '';
     if (pr.step >= lab.steps.length) pr.step = 0;
+    if (pr.ready && pr.run === st.run) pr.step++;
+    delete pr.ready;
     if (pr.step > 0 && pr.run !== st.run) { pr.step = 0; resumeNote = 'Emulator naya hai (purana account mit gaya), isliye lab shuru se.'; }
     if (pr.step === 0) { delete pr.vars; delete pr.run; }
     AG.saveState();
+    let currentRun = st.run;
+    const labCall = (route, body) => call(route, { ...body, run: currentRun });
     const vars = Object.assign({}, pr.vars || {});
     const page = el('section', 'panel asli-lab');
     const back = el('button', 'btn small ghost', '← Asli AWS'); back.onclick = () => show();
     const restart = el('button', 'btn small ghost', '↺ Lab shuru se');
-    restart.onclick = () => { pr.step = 0; delete pr.vars; delete pr.run; AG.saveState(); open(id); };
+    restart.onclick = () => { delete pr.ready; pr.step = 0; delete pr.vars; delete pr.run; AG.saveState(); open(id); };
     const top = el('div', 'btnrow'); top.append(back, restart);
     page.append(top, el('h2', '', lab.icon + ' ' + lab.title), el('p', 'asli-story', lab.story));
     const dots = el('div', 'asli-dots');
@@ -158,17 +162,18 @@ AG.asli = (() => {
       if (cmd === 'vars') { Object.entries(vars).forEach(([k, v]) => print('t-sys', '$' + k + ' = ' + v)); return; }
       const fileCmd = cmd.match(/^(edit|cat)\s+(\S+)$/);
       if (cmd === 'ls') {
-        const r = await call('file', { lab: id, list: true }).catch(() => ({ files: [] }));
+        const r = await labCall('file', { lab: id, list: true }).catch(e => ({ error: e.message }));
+        if (r.error) { print('t-err', r.error); return; }
         print('t-ok', r.files.length ? r.files.join('  ') : '(lab folder khaali hai)'); return;
       }
       if (fileCmd) {
-        const r = await call('file', { lab: id, name: fileCmd[2] }).catch(e => ({ error: e.message }));
+        const r = await labCall('file', { lab: id, name: fileCmd[2] }).catch(e => ({ error: e.message }));
         if (r.error) { print('t-err', r.error); return; }
         if (fileCmd[1] === 'cat') { print(r.content == null ? 't-err' : 't-ok', r.content == null ? 'File nahi mili: ' + fileCmd[2] : r.content); return; }
         return openEditor(fileCmd[2], r.content || '');
       }
       if (cmd === 'help') {
-        print('t-sys', "Asli AWS CLI chalta hai (aws ...). Shell nahi hai: | ; > kaam nahi karte — '--query' aur '--output text' use karo.");
+        print('t-sys', "Lab ke SQS, SNS, DynamoDB, IAM aur Lambda commands yahan chalte hain. Shell nahi hai: | ; > kaam nahi karte — '--query' aur '--output text' use karo.");
         print('t-sys', "'ls' · 'cat file.json' · 'edit file.json' = lab folder ki files. Command mein file://file.json likho.");
         print('t-sys', "'vars' = lab ke variables · 'clear' = screen saaf · upar/neeche tir = purane commands.");
         return;
@@ -182,15 +187,14 @@ AG.asli = (() => {
       running = true; input.disabled = true;
       const wait = el('div', 't-sys', '… chal raha hai'); out.appendChild(wait);
       let r;
-      try { r = await call('run', { cmd: expand(cmd), lab: id }); }
-      catch (e) { r = { code: 1, stdout: '', stderr: 'Bridge se baat nahi hui. Kya ./asli/start.sh abhi bhi chal raha hai?' }; }
+      try { r = await labCall('run', { cmd: expand(cmd), lab: id }); }
+      catch (e) { r = { code: 1, stdout: '', stderr: e.message }; }
       wait.remove();
       if (r.stdout) print('t-ok', r.stdout.replace(/\n$/, ''));
       if (r.stderr) print('t-err', r.stderr.trim());
       if (!r.stdout && !r.stderr && r.code === 0) print('t-sys', '(koi output nahi — command safal)');
       running = false; input.disabled = false; input.focus();
-      const seen = cmd + ' ' + expand(cmd);
-      listeners.slice().forEach(fn => fn(seen, r));
+      listeners.slice().forEach(fn => fn(r));
     }
     function openEditor(name, content) {
       page.querySelector('.asli-file')?.remove();
@@ -200,7 +204,7 @@ AG.asli = (() => {
       ta.setAttribute('aria-label', name);
       const save = el('button', 'btn', 'Save ' + name), cancel = el('button', 'btn ghost', 'Band karo');
       save.onclick = async () => {
-        const r = await call('file', { lab: id, name, content: ta.value }).catch(e => ({ error: e.message }));
+        const r = await labCall('file', { lab: id, name, content: ta.value }).catch(e => ({ error: e.message }));
         print(r.error ? 't-err' : 't-sys', r.error || name + ' save ho gaya (' + ta.value.length + ' akshar).');
         if (!r.error) { box.remove(); input.focus(); }
       };
@@ -214,7 +218,7 @@ AG.asli = (() => {
       else if (e.key === 'ArrowUp' && hIdx > 0) { input.value = history[--hIdx]; e.preventDefault(); }
       else if (e.key === 'ArrowDown') { hIdx = Math.min(history.length, hIdx + 1); input.value = history[hIdx] || ''; e.preventDefault(); }
     });
-    print('t-sys', "Yeh asli AWS CLI hai, emulator par. 'help' likho.");
+    print('t-sys', "AWS CLI local emulator par chalta hai. Lab ke commands ke liye hints dekho. Terminal ki madad ke liye 'help' likho.");
 
     /* steps */
     function drawDots() {
@@ -223,7 +227,7 @@ AG.asli = (() => {
     }
     function next() {
       listeners.length = 0;
-      pr.step++; AG.saveState();
+      delete pr.ready; pr.step++; AG.saveState();
       draw();
     }
     function checkList(box, res) {
@@ -244,11 +248,12 @@ AG.asli = (() => {
       btn.disabled = true; const old = btn.textContent; btn.textContent = 'Ruko…';
       let res;
       try {
-        const r = await call('lab/' + id + '/' + name, { input, fresh: !!fresh });
-        if (r.run) { pr.run = r.run; AG.saveState(); }
+        const r = await labCall('lab/' + id + '/' + name, { input, fresh: !!fresh });
+        if (token !== navToken) return { ok: false };
+        if (r.run) { currentRun = pr.run = r.run; AG.saveState(); }
         if (fresh && r.ok) print('t-sys', '— emulator saaf kiya (naya account) —');
         res = r.ok ? (r.result || {}) : { ok: false, verdict: 'Lab script error: ' + r.error };
-      } catch (e) { res = { ok: false, verdict: 'Bridge se baat nahi hui.' }; }
+      } catch (e) { res = { ok: false, verdict: e.message }; }
       btn.disabled = false; btn.textContent = old;
       (res.log || []).forEach(line => print('t-sys', line));
       if (res.vars) { Object.assign(vars, res.vars); pr.vars = Object.assign({}, vars); AG.saveState(); showVars(); }
@@ -264,13 +269,33 @@ AG.asli = (() => {
       return box;
     }
     // expect condition: 'ok' · 'empty' (koi Messages/Items nahi) · 'has:<text>' · 'hasnt:<text>' · 'err:<text>'
+    // These prediction commands have single-value options and, for invoke, one output file.
+    function predictionArgs(words) {
+      const opts = {}, pos = [];
+      for (let i = 3; i < words.length; i++) {
+        const word = words[i];
+        if (!word.startsWith('--')) { pos.push(word); continue; }
+        const eq = word.indexOf('=');
+        const key = eq < 0 ? word : word.slice(0, eq);
+        opts[key] = eq < 0 ? words[++i] : word.slice(eq + 1);
+      }
+      if (opts['--region'] === st.region) delete opts['--region'];
+      if (opts['--output'] === 'json') delete opts['--output'];
+      return JSON.stringify([words.slice(0, 3), pos, Object.entries(opts).sort()]);
+    }
     function meets(conds, r) {
+      let data;
+      try { data = JSON.parse(r.stdout || '{}'); } catch { /* text is not a JSON observation */ }
       return conds.every(c => {
-        if (c === 'ok') return r.code === 0;
-        if (c === 'empty') return r.code === 0 && !/"(Messages|Items)"\s*:\s*\[\s*\{/.test(r.stdout);
-        if (c.startsWith('has:')) return r.code === 0 && r.stdout.includes(c.slice(4));
-        if (c.startsWith('hasnt:')) return r.code === 0 && !r.stdout.includes(c.slice(6));
         if (c.startsWith('err:')) return r.code !== 0 && r.stderr.includes(c.slice(4));
+        if (r.code !== 0) return false;
+        if (c === 'ok') return true;
+        if (c === 'empty') return data && !Array.isArray(data) && typeof data === 'object' &&
+          (Object.keys(data).length === 0 || (Array.isArray(data.Messages) && !data.Messages.length));
+        if (c.startsWith('count:')) return data?.Count === Number(c.slice(6));
+        if (c === 'functionError') return !!data?.FunctionError;
+        if (c.startsWith('has:')) return r.stdout.includes(c.slice(4));
+        if (c.startsWith('hasnt:')) return !r.stdout.includes(c.slice(6));
         return false;
       });
     }
@@ -283,6 +308,7 @@ AG.asli = (() => {
       return why;
     }
     function nextBtn(box) {
+      pr.ready = true; AG.saveState();
       const b = el('button', 'btn', pr.step + 1 < lab.steps.length ? 'Agla step →' : 'Lab poora karo 🎉');
       b.onclick = next; box.appendChild(b); b.focus();
     }
@@ -312,7 +338,10 @@ AG.asli = (() => {
       } else if (step.kind === 'predict' || step.kind === 'quiz') {
         box.appendChild(optionsBox(step, (picked, opts) => {
           if (step.kind === 'quiz' || !step.run) { box.appendChild(reveal(step, picked, opts)); return nextBtn(box); }
-          const re = new RegExp(step.run.match);
+          const expected = predictionArgs(expand(step.run.cmd).split(/\s+/));
+          const expectedOp = JSON.stringify(JSON.parse(expected)[0]);
+          let nearMissShown = false;
+          let published = false;
           const want = step.run.expect || [{ want: ['ok'] }];
           let at = 0;
           const doIt = el('div', 'asli-run');
@@ -321,8 +350,27 @@ AG.asli = (() => {
           paste.onclick = () => { input.value = step.run.cmd; input.focus(); };
           doIt.appendChild(paste);
           box.appendChild(doIt);
-          listeners.push((cmd, r) => {
-            if (at >= want.length || !re.test(cmd)) return;
+          listeners.push(r => {
+            const words = r.argv || [];
+            if (step.run.publish && words[1] === 'sns' && words[2] === 'publish' && r.code === 0) {
+              const value = flag => words.includes(flag) ? words[words.indexOf(flag) + 1] : words.find(w => w.startsWith(flag + '='))?.slice(flag.length + 1);
+              try {
+                published = value('--topic-arn') === vars.TOPIC && JSON.parse(value('--message')).type === 'OrderPlaced' && !!JSON.parse(r.stdout).MessageId;
+              } catch { published = false; }
+              if (!published) print('t-hint', '💡 Publish hua, par is step ka message nahi. --topic-arn $TOPIC do, aur JSON ko single quotes mein likho: ' +
+                "--message '{\"type\":\"OrderPlaced\",\"orderId\":\"2001\"}'");
+              return;
+            }
+            if (at >= want.length) return;
+            if (predictionArgs(words) !== expected) {
+              // Same operation, different options: tell the learner why nothing happened.
+              if (!nearMissShown && JSON.stringify(words.slice(0, 3)) === expectedOp) {
+                nearMissShown = true;
+                print('t-hint', '💡 Is step ke liye upar wala command waise hi chalao ("Terminal mein daalo" dabao) — alag options ke bina.');
+              }
+              return;
+            }
+            if (step.run.publish && !published) { print('t-hint', 'Pehle isi topic par OrderPlaced publish karo.'); return; }
             if (!meets(want[at].want, r)) {
               if (r.code === 0 && want[at].miss) print('t-hint', '💡 ' + want[at].miss);
               return;
@@ -351,6 +399,7 @@ AG.asli = (() => {
         const b = el('button', 'btn', step.button || (step.kind === 'code' ? 'Deploy + test' : step.kind === 'traffic' ? 'Traffic bhejo' : 'Check karo'));
         let picked = -1, opts = null;
         b.onclick = async () => {
+          if (step.options && picked < 0) return;
           result.innerHTML = '';
           if (step.kind === 'traffic') result.appendChild(el('p', 'muted', '🚦 Traffic chal raha hai — 1–2 minute lag sakte hain…'));
           const res = await action(step.action, editor ? { code: editor.value } : {}, box, b);
@@ -367,8 +416,8 @@ AG.asli = (() => {
         if (!hints.length) hb.disabled = true;
         row.append(b, hb);
         if (step.options) {   // pehle andaaza, phir button
-          row.hidden = true;
-          opts = optionsBox(step, i => { picked = i; row.hidden = false; b.focus(); });
+          row.style.display = 'none'; b.disabled = true;
+          opts = optionsBox(step, i => { picked = i; row.style.display = ''; b.disabled = false; b.focus(); });
           box.appendChild(opts);
         }
         box.append(hintBox, row, result);
@@ -398,7 +447,8 @@ AG.asli = (() => {
   function valid(saved) {
     const rec = v => v && typeof v === 'object' && !Array.isArray(v);
     return rec(saved) && Object.keys(saved).length <= 64 && Object.values(saved).every(v =>
-      rec(v) && Object.keys(v).every(k => ['step', 'done', 'code', 'run', 'vars'].includes(k)) &&
+      rec(v) && Object.keys(v).every(k => ['step', 'done', 'code', 'run', 'vars', 'ready'].includes(k)) &&
+      (v.ready === undefined || typeof v.ready === 'boolean') &&
       (v.run === undefined || (typeof v.run === 'string' && v.run.length <= 20)) &&
       (v.vars === undefined || (rec(v.vars) && Object.keys(v.vars).length <= 24 && Object.values(v.vars).every(x => typeof x === 'string' && x.length <= 600))) &&
       Number.isInteger(v.step) && v.step >= 0 && v.step <= 64 && typeof v.done === 'boolean' &&

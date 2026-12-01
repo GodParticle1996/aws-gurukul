@@ -82,7 +82,7 @@ function stopEmu(region) {
   const e = emus[region];
   if (!e) return Promise.resolve();
   return new Promise(resolve => {
-    if (e.proc.exitCode !== null) return resolve();
+    if (e.proc.exitCode !== null || e.proc.signalCode !== null) return resolve();
     e.proc.killedByBridge = true;
     e.proc.once('exit', () => resolve());
     e.proc.kill('SIGTERM');
@@ -90,11 +90,11 @@ function stopEmu(region) {
   });
 }
 
-/* Region down drill: ek region ka emulator band (state bhi chali jaati hai — asli outage jaisa). */
+/* Local reset removes the in-memory accounts and starts a new primary region. */
 async function resetAll() {
+  RUN = newRun();
   for (const r of Object.keys(REGIONS)) await stopEmu(r);
   await startEmu(REGION);   // DR region sirf lab ke maangne par
-  RUN = newRun();
 }
 
 /* ---------------- aws CLI runner ---------------- */
@@ -118,38 +118,88 @@ function tokenize(line) {
   return out;
 }
 
-// Bridge khud set karta hai, ya file/network/debug ka raasta kholte hain.
-const BLOCKED = ['--endpoint-url', '--profile', '--ca-bundle', '--no-verify-ssl', '--debug', '--cli-input-json',
-  '--cli-input-yaml', '--cli-binary-format'];
-// In flags ki value '/' se shuru ho sakti hai (naam/prefix/query), local path nahi.
-const SLASH_OK = ['--name', '--names', '--path', '--prefix', '--key', '--log-group-name', '--log-group-name-prefix', '--query',
-  '--parameter-filters', '--message', '--message-body', '--message-attributes', '--attributes', '--attribute-value', '--item',
-  '--key-condition-expression', '--filter-expression', '--expression-attribute-values', '--expression-attribute-names'];
+// Only API operations used to build, inspect or repair these labs. CLI helpers have other host-side effects.
+const OPERATIONS = {
+  sqs: 'list-queues create-queue delete-queue get-queue-url get-queue-attributes set-queue-attributes send-message send-message-batch receive-message delete-message purge-queue change-message-visibility list-dead-letter-source-queues',
+  sns: 'list-topics create-topic subscribe list-subscriptions list-subscriptions-by-topic get-subscription-attributes set-subscription-attributes get-topic-attributes publish unsubscribe',
+  iam: 'get-role create-role list-roles list-role-policies get-role-policy put-role-policy delete-role-policy list-attached-role-policies attach-role-policy detach-role-policy get-policy get-policy-version',
+  dynamodb: 'list-tables create-table update-table delete-table describe-table describe-time-to-live scan query get-item put-item delete-item batch-write-item',
+  lambda: 'list-functions get-function get-function-configuration create-function update-function-code invoke list-event-source-mappings get-event-source-mapping create-event-source-mapping update-event-source-mapping delete-event-source-mapping',
+  logs: 'describe-log-groups describe-log-streams get-log-events filter-log-events',
+  ssm: 'get-parameter', sts: 'get-caller-identity',
+};
+const OPTIONS = new Set(('region output query queue-url queue-name queue-name-prefix name topic-arn subscription-arn protocol notification-endpoint ' +
+  'message message-body message-attributes attribute-name attribute-value attribute-names attributes entries receipt-handle max-number-of-messages ' +
+  'wait-time-seconds visibility-timeout delay-seconds table-name attribute-definitions key-schema billing-mode provisioned-throughput item key select ' +
+  'projection-expression filter-expression expression-attribute-names expression-attribute-values exclusive-start-key request-items limit role role-name ' +
+  'assume-role-policy-document policy-name policy-document policy-arn version-id function-name function-response-types event-source-arn batch-size uuid ' +
+  'timeout handler runtime zip-file payload invocation-type log-type maximum-batching-window-in-seconds log-group-name log-group-name-prefix log-stream-name filter-pattern ' +
+  'index-name key-condition-expression max-items page-size starting-token return-consumed-capacity').split(' '));
+const SWITCHES = new Set(['--consistent-read', '--enabled', '--no-enabled', '--no-paginate', '--scan-index-forward', '--no-scan-index-forward']);
+const LISTS = new Set(['attribute-names', 'attribute-definitions', 'key-schema', 'entries', 'function-response-types']);
 const LOCAL_FILE = /^[\w][\w.-]{0,39}$/;
-function checkArgs(argv) {
-  if (argv[0] !== 'aws') throw new Error("Yahan sirf 'aws ...' commands chalte hain.");
-  const words = argv.slice(1).filter(a => !a.startsWith('-'));
-  if (words[0] === 'configure') throw new Error('aws configure ki zaroorat nahi — bridge emulator ke credentials khud deta hai.');
-  for (let i = 1; i < argv.length; i++) {
-    const a = argv[i];
-    const isFlag = a.startsWith('--');
-    const flag = isFlag ? a.split('=')[0] : null;
-    if (flag && BLOCKED.includes(flag)) throw new Error(`${flag} yahan band hai (bridge endpoint, credentials aur files khud sambhalta hai).`);
-    for (const m of a.matchAll(/fileb?:\/\/([^\s"',}\]]*)/g)) {
-      if (!LOCAL_FILE.test(m[1])) throw new Error('Local file sirf lab folder ka saada naam ho sakta hai (jaise file://policy.json).');
-    }
-    const value = isFlag ? (a.includes('=') ? a.slice(a.indexOf('=') + 1) : '') : a;
-    const owner = isFlag ? flag : (argv[i - 1] || '').startsWith('--') ? argv[i - 1].split('=')[0] : null;
-    if (SLASH_OK.includes(owner)) continue;
-    if (/^[/~]/.test(value) || /(^|[\\/])\.\.([\\/]|$)/.test(value))
-      throw new Error('Local path sirf lab folder ke andar ka saada naam ho sakta hai (jaise ./order.json).');
+function localFile(dir, name) {
+  if (!LOCAL_FILE.test(name)) throw new Error('File ka naam saada rakho, jaise out.json.');
+  const file = path.join(dir, name);
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (st && (!st.isFile() || st.nlink !== 1)) throw new Error('Sirf lab folder ki apni file khol sakte ho.');
+  return file;
+}
+
+function labArgv(words) {
+  const args = words.slice();
+  const globals = [];
+  for (let i = 1; i <= 2 && i < args.length;) {
+    const flag = args[i].split('=')[0];
+    if (['--region', '--output', '--query'].includes(flag)) {
+      const count = args[i].includes('=') ? 1 : 2;
+      if (count === 2 && (i + 1 >= args.length || args[i + 1].startsWith('-'))) throw new Error(flag + ' ki value chahiye.');
+      globals.push(...args.splice(i, count));
+    } else i++;
   }
+  return args.concat(globals);
+}
+
+function checkArgs(argv, dir) {
+  if (argv[0] !== 'aws') throw new Error("Yahan sirf 'aws ...' commands chalte hain.");
+  if (!Object.hasOwn(OPERATIONS, argv[1]) || !OPERATIONS[argv[1]].split(' ').includes(argv[2]))
+    throw new Error(`Is lab mein "aws ${argv[1] || ''} ${argv[2] || ''}" nahi chalta. Lab ke SQS, SNS, DynamoDB, IAM, Lambda aur ` +
+      'Logs ke commands chalte hain — hints dekho.');
+  const invoke = argv[1] === 'lambda' && argv[2] === 'invoke';
+  let outfile = null;
+  const seen = new Set();
+  function value(name, v) {
+    if (!v || v.startsWith('-')) throw new Error('--' + name + ' ki value chahiye.');
+    if (/fileb?:|@=/i.test(v)) {
+      const m = v.match(/^fileb?:\/\/([\w][\w.-]{0,39})$/);
+      if (!m) throw new Error('File ke liye file://naam ya fileb://naam alag value mein likho.');
+      if (dir) localFile(dir, m[1]);
+    }
+    if (name === 'protocol' && v !== 'sqs') throw new Error('Is lab mein SNS subscription SQS queue ke liye hai.');
+  }
+  for (let i = 3; i < argv.length; i++) {
+    const word = argv[i];
+    if (SWITCHES.has(word)) continue;
+    if (!word.startsWith('--')) {
+      if (!invoke || outfile || !LOCAL_FILE.test(word)) throw new Error('Command mein file ya extra value sahi nahi hai.');
+      outfile = word;
+      if (dir) localFile(dir, outfile);
+      continue;
+    }
+    const split = word.indexOf('=');
+    const name = word.slice(2, split < 0 ? undefined : split);
+    if (!OPTIONS.has(name) || seen.has(name)) throw new Error('Is lab mein yeh option nahi chalta ya do baar diya: --' + name);
+    seen.add(name);
+    value(name, split < 0 ? argv[++i] : word.slice(split + 1));
+    while (LISTS.has(name) && i + 1 < argv.length && !argv[i + 1].startsWith('-')) value(name, argv[++i]);
+  }
+  if (invoke && !outfile) throw new Error('Invoke ka jawab rakhne ke liye out.json jaisa naam do.');
 }
 
 function regionOf(argv) {
   const i = argv.indexOf('--region');
   const r = i > 0 ? argv[i + 1] : (argv.find(a => a.startsWith('--region=')) || '').slice(9) || REGION;
-  if (!REGIONS[r]) throw new Error(`Is lab mein region ${r} nahi hai. Regions: ${Object.keys(REGIONS).join(', ')}`);
+  if (!Object.hasOwn(REGIONS, r)) throw new Error(`Is lab mein region ${r} nahi hai. Regions: ${Object.keys(REGIONS).join(', ')}`);
   return r;
 }
 
@@ -186,6 +236,7 @@ function labDir(lab) {
   const id = /^[a-z0-9-]{1,40}$/.test(lab || '') ? lab : 'scratch';
   const dir = path.join(WORK, 'labs', id);
   fs.mkdirSync(dir, { recursive: true });
+  if (fs.realpathSync(dir) !== path.join(ROOT_REAL, 'asli', '.work', 'labs', id)) throw new Error('Lab folder ka path galat hai.');
   return dir;
 }
 
@@ -193,7 +244,7 @@ function labDir(lab) {
 function aws(argv, { lab, timeout = 60000 } = {}) {
   return new Promise(resolve => {
     let region;
-    try { checkArgs(argv); region = regionOf(argv); }
+    try { checkArgs(argv, labDir(lab)); region = regionOf(argv); }
     catch (e) { return resolve({ code: 2, stdout: '', stderr: e.message }); }
     if (!emus[region]?.up) {
       const svc = argv.slice(1).find(a => !a.startsWith('-')) || 'service';
@@ -222,18 +273,19 @@ function labCtx(lab) {
     },
     async tryJson(args, opts) { try { return await ctx.json(args, opts); } catch { return null; } },
     write(name, content) {
-      if (!/^[\w.-]+$/.test(name)) throw new Error('bad file name');
-      fs.writeFileSync(path.join(ctx.dir, name), typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+      fs.writeFileSync(localFile(ctx.dir, name), typeof content === 'string' ? content : JSON.stringify(content, null, 2));
     },
-    // files = { 'handler.py': '...' } → lab folder mein <name>.zip (Lambda deploy ke liye). Python zipfile se.
     zip(name, files) {
-      if (!/^[\w.-]+\.zip$/.test(name)) throw new Error('bad zip name');
-      const spec = path.join(ctx.dir, '.zipspec.json');
-      fs.writeFileSync(spec, JSON.stringify({ out: path.join(ctx.dir, name), files }));
-      return new Promise((resolve, reject) => execFile('python3', ['-I', '-c',
-        'import sys,json,zipfile\ns=json.load(open(sys.argv[1]))\nwith zipfile.ZipFile(s["out"],"w",zipfile.ZIP_DEFLATED) as z:\n' +
-        ' for n,c in s["files"].items(): z.writestr(zipfile.ZipInfo(n,(2020,1,1,0,0,0)),c)', spec],
-      { timeout: 20000 }, err => { fs.rmSync(spec, { force: true }); err ? reject(err) : resolve(name); }));
+      const output = localFile(ctx.dir, name);
+      if (!name.endsWith('.zip') || !Object.keys(files).every(n => LOCAL_FILE.test(n))) throw new Error('bad zip name');
+      return new Promise((resolve, reject) => {
+        const child = execFile('python3', ['-I', '-c',
+          'import sys,json,zipfile\nwith zipfile.ZipFile(sys.argv[1],"w") as z:\n' +
+          ' for n,c in json.load(sys.stdin).items(): z.writestr(zipfile.ZipInfo(n,(2020,1,1,0,0,0)),c)', output],
+        { timeout: 20000 }, err => err ? reject(err) : resolve(name));
+        child.stdin.on('error', reject);
+        child.stdin.end(JSON.stringify(files));
+      });
     },
     async startRegion(r) { if (!emus[r]?.up) await startEmu(r); },
     async stopRegion(r) { await stopEmu(r); if (emus[r]) emus[r].up = false; },
@@ -322,31 +374,56 @@ async function api(req, res, route) {
   }
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST chahiye' });
   const body = await readBody(req);
+  return serial(() => dispatch(res, route, body));
+}
+
+async function dispatch(res, route, body) {
+  if (body.run !== undefined && body.run !== RUN)
+    return sendJson(res, 409, { error: 'Doosre tab ne naya lab shuru kiya. Page reload karo.' });
   if (route === 'run') {
     if (typeof body.cmd !== 'string' || body.cmd.length > 8000) return sendJson(res, 400, { error: 'cmd chahiye' });
     let argv;
-    try { argv = tokenize(body.cmd.trim()); } catch (e) { return sendJson(res, 200, { code: 2, stdout: '', stderr: e.message }); }
+    try { argv = labArgv(tokenize(body.cmd.trim())); } catch (e) { return sendJson(res, 200, { code: 2, stdout: '', stderr: e.message }); }
     if (!argv.length) return sendJson(res, 200, { code: 0, stdout: '', stderr: '' });
-    return sendJson(res, 200, await serial(() => aws(argv, { lab: body.lab })));
+    return sendJson(res, 200, { ...await aws(argv, { lab: body.lab }), argv });
   }
   if (route === 'reset') {
-    await serial(async () => {
-      await resetAll();
-      const dir = labDir(body.lab); fs.rmSync(dir, { recursive: true, force: true }); labDir(body.lab);
-    });
-    return sendJson(res, 200, { ok: true });
+    await resetAll();
+    const dir = labDir(body.lab);
+    fs.rmSync(dir, { recursive: true, force: true });
+    labDir(body.lab);
+    return sendJson(res, 200, { ok: true, run: RUN });
   }
   if (route === 'file') {
     // Lab folder ki chhoti text files: terminal ke edit/cat/ls ke liye. Sirf saade naam, sirf lab folder.
     const dir = labDir(body.lab);
-    if (body.list) return sendJson(res, 200, { files: fs.readdirSync(dir).filter(f => fs.statSync(path.join(dir, f)).isFile()) });
-    if (typeof body.name !== 'string' || !/^[\w][\w.-]{0,39}$/.test(body.name)) return sendJson(res, 400, { error: 'File ka naam saada rakho (jaise policy.json)' });
-    const file = path.join(dir, body.name);
-    if (typeof body.content === 'string') {
-      if (body.content.length > 32 * 1024) return sendJson(res, 400, { error: 'File bahut badi hai' });
-      fs.writeFileSync(file, body.content); return sendJson(res, 200, { ok: true });
+    if (body.list) return sendJson(res, 200, { files: fs.readdirSync(dir, { withFileTypes: true })
+      .filter(f => LOCAL_FILE.test(f.name) && f.isFile() && fs.lstatSync(path.join(dir, f.name)).nlink === 1).map(f => f.name) });
+    if (typeof body.name !== 'string' || !LOCAL_FILE.test(body.name)) return sendJson(res, 400, { error: 'File ka naam saada rakho (jaise policy.json)' });
+    const file = localFile(dir, body.name);
+    const writing = typeof body.content === 'string';
+    if (writing && Buffer.byteLength(body.content) > 32 * 1024) return sendJson(res, 400, { error: 'File bahut badi hai' });
+    const flags = writing ? fs.constants.O_WRONLY | fs.constants.O_CREAT : fs.constants.O_RDONLY;
+    let fd;
+    try {
+      fd = fs.openSync(file, flags | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.nlink !== 1) return sendJson(res, 400, { error: 'Sirf lab folder ki apni file khol sakte ho.' });
+      if (writing) {
+        fs.ftruncateSync(fd);
+        fs.writeFileSync(fd, body.content);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (st.size > 32 * 1024) return sendJson(res, 400, { error: 'Editor ke liye file bahut badi hai.' });
+      const buf = Buffer.alloc(st.size);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return sendJson(res, 200, { content: buf.toString('utf8', 0, n) });
+    } catch (e) {
+      if (!writing && e.code === 'ENOENT') return sendJson(res, 200, { content: null });
+      throw e;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
-    return sendJson(res, 200, { content: fs.existsSync(file) ? fs.readFileSync(file, 'utf8').slice(0, 32 * 1024) : null });
   }
   const m = route.match(/^lab\/([a-z0-9-]{1,40})\/([a-zA-Z][a-zA-Z0-9]{0,29})$/);
   if (m) {
@@ -354,16 +431,15 @@ async function api(req, res, route) {
     if (!mod || !Object.hasOwn(mod, m[2]) || typeof mod[m[2]] !== 'function') return sendJson(res, 404, { error: 'lab action nahi mila' });
     try {
       // fresh = saaf account + setup ek hi serial kaam mein (do tabs beech mein na ghusein)
-      const out = await serial(async () => {
-        if (body.fresh) {
-          await resetAll();
-          fs.rmSync(labDir(m[1]), { recursive: true, force: true });
-        }
-        return mod[m[2]](labCtx(m[1]), body.input || {});
-      });
+      if (body.fresh) {
+        if (m[2] !== 'setup') return sendJson(res, 400, { error: 'Naya account setup step par banta hai.' });
+        await resetAll();
+        fs.rmSync(labDir(m[1]), { recursive: true, force: true });
+      }
+      const out = await mod[m[2]](labCtx(m[1]), body.input || {});
       return sendJson(res, 200, { ok: true, run: RUN, result: out ?? null });
     } catch (e) {
-      return sendJson(res, 200, { ok: false, error: e.message, stderr: e.result?.stderr });
+      return sendJson(res, 200, { ok: false, run: RUN, error: e.message, stderr: e.result?.stderr });
     }
   }
   return sendJson(res, 404, { error: 'route nahi mila' });

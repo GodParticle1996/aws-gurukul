@@ -7,8 +7,8 @@ AG.asliLabs.push({
   pitch: 'Khud SQS → Lambda → DynamoDB payment pipeline banao, phir 40 orders ka load bhejo',
   level: 'sqssns',
   xp: 140,
-  story: 'ShopKaro ka payment function (shopkaro-pay) taiyaar hai: har order ko DynamoDB mein likhta hai aur gateway se ' +
-    'charge karta hai. Baaki pipeline tum banaoge. Phir bridge 40 orders bhejega — 30 achhe, 6 dobara aaye (retry), aur ' +
+  story: 'ShopKaro ka payment function (shopkaro-pay) taiyaar hai: har order ko DynamoDB mein likhta hai aur lab ke ledger mein ' +
+    'charge likhta hai. Baaki pipeline tum banaoge. Phir bridge 40 orders bhejega — 30 achhe, 6 dobara aaye (retry), aur ' +
     '4 zehreele. Scorecard batayega: kisi ka do baar paisa kata? Koi order kho gaya?',
   steps: [
     {
@@ -35,7 +35,7 @@ AG.asliLabs.push({
         'Template: queue-attrs.json (edit queue-attrs.json).',
       action: 'checkQueues',
       hints: [
-        'DLQ ka ARN chahiye: aws sqs get-queue-attributes --queue-url <dlq url> --attribute-names QueueArn',
+        'Source queue ko kaise pata chalega ki fail hua order kis DLQ mein bhejna hai?',
         'Function timeout 2 s → 6 × 2 = 12 s se kam nahi. Lambda ke saath AWS maxReceiveCount kam se kam 5 kehta hai.',
         'edit queue-attrs.json mein TODO bharo, phir: aws sqs create-queue --queue-name shopkaro-pay-q --attributes file://queue-attrs.json',
       ],
@@ -43,10 +43,10 @@ AG.asliLabs.push({
     {
       kind: 'task',
       text: 'Banao 3/4 — permission. Role ko sirf utna do jitna chahiye: payments table par PutItem, aur queue se messages ' +
-        'padhne/mitane ke liye ReceiveMessage, DeleteMessage, GetQueueAttributes. Resource "*" nahi. Template: pay-policy.json.',
+        'padhne/mitane ke liye ReceiveMessage, DeleteMessage, GetQueueAttributes. Template pay-policy.json mein seedhe Allow statements bharo. Resource "*" nahi.',
       action: 'checkRole',
       hints: [
-        'Table ka ARN: aws dynamodb describe-table --table-name shopkaro-payments --query Table.TableArn',
+        'Payments table aur queue ke liye kaunse alag ARN chahiye?',
         'edit pay-policy.json — har TODO mein action ka naam ya ARN.',
         'aws iam put-role-policy --role-name shopkaro-pay-role --policy-name pay --policy-document file://pay-policy.json',
       ],
@@ -57,8 +57,8 @@ AG.asliLabs.push({
         'ko batchItemFailures mein lautata hai — mapping ko yeh jawab samajhna chahiye.',
       action: 'checkMapping',
       hints: [
-        'aws lambda create-event-source-mapping --function-name shopkaro-pay --event-source-arn <queue ka ARN> …',
-        'Partial batch jawab ke liye flag: --function-response-types ReportBatchItemFailures',
+        'Function ko kis queue ke ARN se jodoge?',
+        'aws lambda create-event-source-mapping --function-name $FN --event-source-arn $PAY_Q_ARN --batch-size 10 --function-response-types ReportBatchItemFailures',
       ],
     },
     {
@@ -76,7 +76,7 @@ AG.asliLabs.push({
         'Poora batch baar-baar retry hoga aur achhe orders bhi DLQ mein jaayenge'],
       answer: 1,
       why: 'Bina ReportBatchItemFailures ke, function ka safal return = poora batch safal. batchItemFailures wali list ko koi ' +
-        'nahi padhta, toh kharab orders bhi delete ho gaye — na DLQ, na alarm. Agar function exception throw karta, tab ' +
+        'nahi padhta, toh kharab orders bhi delete ho gaye — is lab ki DLQ mein bhi nahi dikhe. Agar function exception throw karta, tab ' +
         'poora batch retry hota. Isliye yeh flag aur function ka jawab hamesha saath badlo.',
       action: 'breakPartial',
       button: 'Naya traffic bhejo',
@@ -87,11 +87,11 @@ AG.asliLabs.push({
       options: ['SQS ne duplicate rok diye', 'DynamoDB conditional put — attribute_not_exists(orderId) — ne doosri baar charge se pehle rok diya',
         'Visibility timeout ne'],
       answer: 1,
-      why: 'Standard SQS aur retries duplicate laate hi hain. Bachav consumer mein hai: pehle orderId ki row conditional likho, ' +
-        'charge tabhi karo jab row nayi ho. Isi ko idempotent consumer kehte hain.',
+      why: 'Standard SQS ek message dobara de sakti hai. Bachav consumer mein hai: is lab mein payment row aur ledger charge ek transaction mein likhte hain. ' +
+        'Pehle se orderId hai toh dono writes rukti hain. Alag payment gateway ke liye wahi orderId idempotency key banao.',
     },
   ],
   takeaway: 'Visibility timeout ≥ 6 × function timeout, Lambda ke saath maxReceiveCount ≥ 5. Role ko sirf zaroori actions, ' +
     'sahi Resource par. ReportBatchItemFailures aur function ka batchItemFailures jawab saath chalte hain — ek ho aur doosra ' +
-    'nahi, toh kharab orders chupchaap gayab. Double charge ka ilaaj: orderId par conditional write.',
+    'nahi, toh kharab orders chupchaap gayab. Lab mein conditional payment aur ledger charge ek saath likhe jaate hain.',
 });

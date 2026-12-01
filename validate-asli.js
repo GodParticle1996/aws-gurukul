@@ -8,7 +8,7 @@ const { tokenize, checkArgs } = require('./asli/bridge.js');
 
 const BOOKISH = /\b(vaakya|misaal|tulna|pushti|surakshit|upyog|prayog|avashyak|uchit|sthiti|kripya)\b/i;
 const KINDS = ['setup', 'predict', 'quiz', 'task', 'code', 'traffic'];
-const COND = /^(ok|empty|has:.+|hasnt:.+|err:.+)$/;
+const COND = /^(ok|empty|count:\d+|functionError|has:.+|hasnt:.+|err:.+)$/;
 const labs = Array.from(AG.asliLabs);
 assert.ok(labs.length >= 4, 'kam se kam 4 labs');
 assert.equal(new Set(labs.map(l => l.id)).size, labs.length, 'lab ids unique');
@@ -70,6 +70,14 @@ for (const c of ['ls -la', 'aws sqs list-queues | cat', 'aws configure list', 'a
   'aws s3 cp ../x s3://b/k', 'aws sqs y --attributes=file:///etc/passwd', 'aws lambda invoke --function-name f ~/out.json',
   'aws sqs z --attributes file://../a.json', 'aws sqs list-queues $(id)'])
   assert.throws(() => checkArgs(tokenize(c)), 'block: ' + c);
+
+// Local CLI helpers and extra output files are outside the lab command contract.
+for (const args of [
+  ['aws', 'lambda', 'invoke', '--function-name', 'packing', 'one.json', 'two.json'],
+  ['aws', 'lambda', 'invoke', '--function-name', 'packing'],
+  ['aws', 'sqs', 'list-queues', '--profile=demo'],
+  ['aws', 'configure', 'list'],
+]) assert.throws(() => checkArgs(args));
 
 // Progress record shape
 assert.ok(AG.asli.valid({ 'poison-order': { step: 2, done: false, run: 'abc', vars: { ORDERS: 'u' } } }));

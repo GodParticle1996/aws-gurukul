@@ -4,11 +4,11 @@ AG.asliLabs.push({
   title: 'Mumbai down',
   kindLabel: 'Region drill',
   minutes: 15,
-  pitch: 'Do asli regions, ek band — backup se Singapore chalu karo aur RPO/RTO khud gino',
+  pitch: 'Do local emulators, ek band — backup se Singapore chalu karo aur RPO/RTO khud gino',
   level: 'dr',
   xp: 100,
   story: 'ShopKaro ka orders data Mumbai (ap-south-1) mein hai. DR plan: har ghante backup, aur Singapore (ap-southeast-1) ' +
-    'mein khaali table pehle se taiyaar (pilot light). Is lab mein do alag emulators do regions hain — aur ek ko sach mein band kiya jaayega.',
+    'mein backup restore karne ke liye khaali table pehle se taiyaar hai. Is lab mein do alag emulators do regions hain — aur ek ko sach mein band kiya jaayega.',
   steps: [
     {
       kind: 'setup',
@@ -24,10 +24,9 @@ AG.asliLabs.push({
         cmd: 'aws dynamodb scan --table-name shopkaro-orders --select COUNT',
         match: 'dynamodb scan.*shopkaro-orders(?!.*(ap-southeast-1|\\$SIN))',
         say: 'Mumbai (default region) mein gino:',
-        expect: [{ want: ['has:"Count": 50'], miss: 'Count 50 nahi aaya — kya --region badal diya? Default (Mumbai) par chalao.' }],
+        expect: [{ want: ['count:50'], miss: 'Count 50 nahi aaya — kya --region badal diya? Default (Mumbai) par chalao.' }],
       },
-      why: 'Backup ke baad jo aaya, woh sirf Mumbai mein tha. Backup se restore = 09:00 tak ka data. Is "kitna data jaa sakta ' +
-        'hai" ko RPO kehte hain — yahan ~40 minute, yaani 10 orders.',
+      why: '09:00 ke backup mein 40 orders hain. 09:40 tak aaye agle 10 orders sirf Mumbai mein hain.',
     },
     {
       kind: 'setup',
@@ -46,8 +45,8 @@ AG.asliLabs.push({
         match: 'dynamodb scan.*shopkaro-orders(?!.*(ap-southeast-1|\\$SIN))',
         expect: [{ want: ['err:Could not connect'], miss: 'Command chal gaya? Kya --region Singapore tha? Default (Mumbai) par chalao.' }],
       },
-      why: 'Region outage mein API endpoint hi jawab nahi deta. Data shayad wahan safe ho, par tum tak nahi pahunch sakta — ' +
-        'isliye DR plan hamesha doosre region mein hota hai, aur us region ke commands mein --region alag dena padta hai.',
+      why: 'Is drill mein Mumbai ka emulator band hai. Data shayad wahan safe ho, par tum tak nahi pahunch sakta — ' +
+        'Singapore ki table dekhne ke liye --region $SIN do.',
     },
     {
       kind: 'task',
@@ -55,33 +54,31 @@ AG.asliLabs.push({
         'batch-write-item ek baar mein 25 items tak leta hai — isliye backup do files mein hai.',
       action: 'checkRestore',
       hints: [
-        'Lab folder ki files dekho: ls',
+        'ls mein 09:00 ke backup ki kaunsi files dikh rahi hain?',
         'aws dynamodb batch-write-item --request-items file://backup-0900-part1.json --region $SIN',
         'part2 bhi daalo, phir gino: aws dynamodb scan --table-name shopkaro-orders --select COUNT --region $SIN',
       ],
     },
     {
       kind: 'quiz',
-      text: 'Mumbai gaya 09:41 par, aur Singapore restore poora hua jab tumne dono files daal di. ShopKaro jitni der band ' +
-        'raha, use kya kehte hain?',
-      options: ['RPO — kitna data gaya', 'RTO — wapas chalu hone mein kitna time laga', 'SLA — AWS ka vaada'],
+      text: 'ShopKaro ne outage se pehle tay kiya ki service 15 minute ke andar wapas chalni chahiye. Is limit ka naam kya hai?',
+      options: ['RPO — kitna purana data chalega', 'RTO — service wapas laane ki time limit', 'SLA — service ka samjhauta'],
       answer: 1,
-      why: 'RTO = band rehne ka time (yahan: tumhare restore commands jitna). RPO = kitna data gaya (yahan: 10 orders, ~40 minute). ' +
-        'Dono alag cheezein hain, aur DR design dono ke liye alag faisle leta hai.',
+      why: 'RTO downtime ki limit hai. RPO batata hai kitne waqt ka data khona chalega. 09:00 se 09:41 tak ka gap 41 minute tha. ' +
+        '10 orders kho gaye. Is drill mein humne table restore ki. Customers ki service kab chali, woh alag se naapna hoga.',
     },
     {
       kind: 'quiz',
-      text: 'Business kehta hai: order khona bilkul nahi chalega — RPO kuch second, RTO kuch minute. Kya chunoge?',
+      text: 'Business kehta hai: kuch second ka data loss chalega, service kuch minute mein wapas chahiye. Kya chunoge?',
       options: ['Har ghante backup Singapore copy karo (abhi wala plan)',
         'DynamoDB global table — Singapore mein live replica, async replication (aam taur par 1 second ke andar)',
         'Mumbai mein hi Multi-AZ — 3 AZ kaafi hain'],
       answer: 1,
       why: 'Multi-AZ region ke andar bachata hai, poore region ke jaane se nahi. Ghante wala backup = RPO ghante tak. Global ' +
-        'table ka replica pehle se live hai, toh RPO second ke aas-paas aur RTO bas traffic modne jitna. Bilkul zero data ' +
-        'loss chahiye toh multi-Region strong consistency (MRSC) — par har write ki latency badhti hai.',
+        'table mein async copy aam taur par jaldi pahunchti hai, par der badh sakti hai. Service ke liye traffic bhi modna hoga. Zero data ' +
+        'loss ka target ho toh supported regions mein MRSC dekho. Doosre region ke jawab ka intezaar writes ka waqt badha sakta hai.',
     },
   ],
-  takeaway: 'Region outage = endpoint gayab, data tak pahunch nahi. RPO = kitna data gaya (backup kitna purana), RTO = kitni ' +
-    'der band. Pilot light mein data restore karna padta hai; global table mein replica pehle se live hota hai. ' +
-    'DR ka plan aur commands (--region) pehle se likh kar practice karo.',
+  takeaway: 'RPO batata hai kitne waqt ka data khona chalega. RTO batata hai service kitni der band reh sakti hai. ' +
+    'Backup restore ke baad data aur service dono jaancho. Global table ke saath bhi traffic modne ki practice karo.',
 });

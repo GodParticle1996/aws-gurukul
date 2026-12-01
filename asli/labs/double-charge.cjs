@@ -1,5 +1,6 @@
 'use strict';
 // Lab: Double charge (Banao aur Todo). Learner SQS → Lambda → DynamoDB payment pipeline banata hai; bridge traffic bhejta hai.
+const { randomUUID } = require('node:crypto');
 const FN = 'shopkaro-pay', ROLE = 'shopkaro-pay-role', TABLE = 'shopkaro-payments', LEDGER = 'shopkaro-ledger';
 const Q = 'shopkaro-pay-q', DLQ = 'shopkaro-pay-dlq';
 const FN_TIMEOUT = 2;
@@ -22,18 +23,19 @@ def handler(event, context):
             if order.get("pincode") == "00000":
                 raise ValueError("galat pincode")
             try:
-                ddb.put_item(
-                    TableName=TABLE,
-                    Item={"orderId": {"S": order["orderId"]}, "amount": {"N": str(order["amount"])}},
-                    ConditionExpression="attribute_not_exists(orderId)",
-                )
-            except Exception as e:
-                if getattr(e, "response", {}).get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                ddb.transact_write_items(TransactItems=[
+                    {"Put": {"TableName": TABLE,
+                             "Item": {"orderId": {"S": order["orderId"]}, "amount": {"N": str(order["amount"])}},
+                             "ConditionExpression": "attribute_not_exists(orderId)"}},
+                    {"Put": {"TableName": LEDGER,
+                             "Item": {"chargeId": {"S": str(uuid.uuid4())}, "orderId": {"S": order["orderId"]}}}},
+                ])
+            except ddb.exceptions.TransactionCanceledException as e:
+                reasons = e.response.get("CancellationReasons", [])
+                if reasons and reasons[0].get("Code") == "ConditionalCheckFailed":
                     print("duplicate, charge nahi", order["orderId"])
                     continue
                 raise
-            # payment gateway ko charge — ledger = gateway ki apni copy
-            ddb.put_item(TableName=LEDGER, Item={"chargeId": {"S": str(uuid.uuid4())}, "orderId": {"S": order["orderId"]}})
         except Exception as e:
             print("FAIL", rec.get("messageId"), repr(e))
             failures.append({"itemIdentifier": rec["messageId"]})
@@ -56,30 +58,26 @@ async function queue(ctx, name) {
   const a = (await ctx.json(['sqs', 'get-queue-attributes', '--queue-url', u.QueueUrl, '--attribute-names', 'All'])).Attributes;
   return { url: u.QueueUrl, a };
 }
-async function mapping(ctx) {
+async function mapping(ctx, arn) {
   const m = (await ctx.json(['lambda', 'list-event-source-mappings', '--function-name', FN])).EventSourceMappings || [];
-  return m[0] || null;
+  return m.find(x => x.EventSourceArn === arn) || null;
 }
-async function scanAll(ctx, table) {
-  const r = await ctx.tryJson(['dynamodb', 'scan', '--table-name', table]);
-  return r?.Items || [];
-}
-
-// Role ki policies se dekho ki action allowed hai ya nahi (sirf lab ke liye seedha check: inline + Resource match).
+// Compare the grants the learner actually attached, including managed policy versions.
 async function rolePolicies(ctx) {
   const names = (await ctx.json(['iam', 'list-role-policies', '--role-name', ROLE])).PolicyNames || [];
-  const out = [];
-  for (const n of names) {
-    const p = (await ctx.json(['iam', 'get-role-policy', '--role-name', ROLE, '--policy-name', n])).PolicyDocument;
-    out.push(typeof p === 'string' ? JSON.parse(decodeURIComponent(p)) : p);
+  const docs = [];
+  const decode = d => typeof d === 'string' ? JSON.parse(d.trim().startsWith('{') ? d : decodeURIComponent(d)) : d;
+  for (const name of names) {
+    const p = await ctx.json(['iam', 'get-role-policy', '--role-name', ROLE, '--policy-name', name]);
+    docs.push(decode(p.PolicyDocument));
   }
-  const attached = (await ctx.json(['iam', 'list-attached-role-policies', '--role-name', ROLE])).AttachedPolicies || [];
-  return { docs: out, attached };
-}
-function allows(docs, action, resource) {
-  const match = (pat, v) => new RegExp('^' + String(pat).split('*').map(x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(v);
-  return docs.some(d => [].concat(d.Statement || []).some(s => s.Effect === 'Allow' &&
-    [].concat(s.Action || []).some(a => match(a, action)) && [].concat(s.Resource || []).some(r => match(r, resource))));
+  const attached = await ctx.json(['iam', 'list-attached-role-policies', '--role-name', ROLE]);
+  for (const { PolicyArn } of attached.AttachedPolicies || []) {
+    const p = await ctx.json(['iam', 'get-policy', '--policy-arn', PolicyArn]);
+    const v = await ctx.json(['iam', 'get-policy-version', '--policy-arn', PolicyArn, '--version-id', p.Policy.DefaultVersionId]);
+    docs.push(decode(v.PolicyVersion.Document));
+  }
+  return docs.flatMap(d => [].concat(d.Statement || []));
 }
 
 async function drained(ctx, url, maxSecs) {
@@ -95,12 +93,11 @@ async function drained(ctx, url, maxSecs) {
 }
 
 async function traffic(ctx, tag) {
-  let q = await queue(ctx, Q);
+  tag += '-' + randomUUID();
+  const q = await queue(ctx, Q);
   if (!q || !(await queue(ctx, DLQ))) return { ok: false, verdict: 'Queue ya DLQ nahi mili. Pehle Banao wale steps poore karo.' };
   if (await drained(ctx, q.url, 120)) return { ok: false, verdict: 'Pichhle round ke messages abhi queue mein hain. Thoda ruk kar dobara chalao.' };
   const d = await queue(ctx, DLQ);
-  const dlqBefore = Number(d.a.ApproximateNumberOfMessages || 0);
-  const ledgerBefore = (await scanAll(ctx, LEDGER)).length;
   const orders = [];
   for (let i = 1; i <= 30; i++) orders.push({ orderId: `${tag}-${i}`, amount: 100 + i, pincode: '560001' });
   for (const i of [3, 7, 11, 19, 23, 29]) orders.push({ orderId: `${tag}-${i}`, amount: 100 + i, pincode: '560001' });  // retry/duplicate
@@ -108,22 +105,57 @@ async function traffic(ctx, tag) {
   orders.sort((a, b) => (a.orderId.length * 7 + a.orderId.charCodeAt(a.orderId.length - 1)) % 5 - (b.orderId.length * 7 + b.orderId.charCodeAt(b.orderId.length - 1)) % 5);
   for (let i = 0; i < orders.length; i += 10) {
     const entries = orders.slice(i, i + 10).map((o, k) => ({ Id: 'm' + (i + k), MessageBody: JSON.stringify(o) }));
-    await ctx.json(['sqs', 'send-message-batch', '--queue-url', q.url, '--entries', JSON.stringify(entries)]);
+    const sent = await ctx.json(['sqs', 'send-message-batch', '--queue-url', q.url, '--entries', JSON.stringify(entries)]);
+    if (sent.Successful?.length !== entries.length || sent.Failed?.length) return { ok: false, verdict: 'Saare orders queue tak nahi pahunche. Traffic dobara bhejo.' };
   }
   // queue khaali hone tak ruko (visible + in-flight = 0), max ~180 s
   const t0 = Date.now();
   await ctx.sleep(2000);
   const left = await drained(ctx, q.url, 180);
   const secs = Math.round((Date.now() - t0) / 1000);
-  const ledger = (await scanAll(ctx, LEDGER)).slice(0).map(it => it.orderId.S).filter(id => id.startsWith(tag + '-'));
-  const per = {};
-  ledger.forEach(id => { per[id] = (per[id] || 0) + 1; });
-  const unique = Object.keys(per).length;
-  const doubles = Object.values(per).filter(n => n > 1).length;
-  const dlqNow = Number((await queue(ctx, DLQ)).a.ApproximateNumberOfMessages || 0) - dlqBefore;
-  const good = 30;
-  const lost = good - unique;
-  return { secs, left, unique, doubles, dlq: dlqNow, lost, ledgerAdded: ledger.length, ledgerBefore };
+  const items = (await ctx.json(['dynamodb', 'scan', '--table-name', LEDGER, '--consistent-read'])).Items;
+  const ledger = items.map(it => it.orderId?.S).filter(id => id?.startsWith(tag + '-'));
+  const good = new Set(orders.filter(o => o.pincode !== '00000').map(o => o.orderId));
+  const poison = new Set(orders.filter(o => o.pincode === '00000').map(o => o.orderId));
+  const unique = new Set(ledger.filter(id => good.has(id))).size;
+  const doubles = ledger.length - new Set(ledger).size;
+  const dead = new Set();
+  for (;;) {
+    const r = await ctx.json(['sqs', 'receive-message', '--queue-url', d.url, '--max-number-of-messages', '10', '--wait-time-seconds', '1']);
+    if (!r.Messages?.length) break;
+    for (const m of r.Messages) {
+      const id = JSON.parse(m.Body).orderId;
+      if (id?.startsWith(tag + '-')) dead.add(id);
+      // These are test messages. Remove after observation so retries never count old traffic.
+      await ctx.json(['sqs', 'delete-message', '--queue-url', d.url, '--receipt-handle', m.ReceiptHandle]);
+    }
+  }
+  const unexpected = ledger.some(id => !good.has(id)) || [...dead].some(id => !poison.has(id));
+  return { secs, left, unique, doubles, dlq: dead.size, lost: good.size - unique, unexpected };
+
+}
+
+async function checkMapping(ctx, requirePartial) {
+  const q = await queue(ctx, Q);
+  const m = await mapping(ctx, q?.a.QueueArn);
+  const checks = [
+    { name: 'Event source mapping bani (queue → function)', ok: !!m && m.EventSourceArn === q?.a.QueueArn, detail: m ? m.EventSourceArn : 'nahi mili' },
+    { name: 'Enabled hai', ok: !!m && m.State === 'Enabled', detail: m?.State },
+    { name: 'Batch size 10', ok: !!m && m.BatchSize === 10, detail: m ? String(m.BatchSize) : '' },
+    { name: 'FunctionResponseTypes mein ReportBatchItemFailures', ok: !requirePartial || !!m && (m.FunctionResponseTypes || []).includes('ReportBatchItemFailures') },
+  ];
+  const ok = checks.every(c => c.ok);
+  return { ok, checks, vars: m ? { ESM_UUID: m.UUID } : undefined,
+    verdict: ok ? 'Pipeline judi! Ab asli traffic bhejo.' : 'Abhi theek nahi.' };
+}
+
+async function buildProblem(ctx, requirePartial) {
+  for (const grade of [module.exports.checkTable, module.exports.checkQueues, module.exports.checkRole]) {
+    const result = await grade(ctx);
+    if (!result.ok) return result;
+  }
+  const result = await checkMapping(ctx, requirePartial);
+  return result.ok ? null : result;
 }
 
 module.exports = {
@@ -158,6 +190,7 @@ module.exports = {
     const key = t ? t.KeySchema.map(k => k.AttributeName + ':' + k.KeyType).join(',') : '';
     const checks = [
       { name: `Table ${TABLE} bani aur ACTIVE hai`, ok: !!t, detail: t ? '' : 'table nahi mili' },
+      { name: 'Billing on-demand hai', ok: t?.BillingModeSummary?.BillingMode === 'PAY_PER_REQUEST' },
       { name: 'Partition key = orderId (sirf HASH, koi sort key nahi)', ok: key === 'orderId:HASH', detail: key || '—' },
       { name: 'orderId ka type String (S)', ok: !!t && t.AttributeDefinitions.some(a => a.AttributeName === 'orderId' && a.AttributeType === 'S') },
     ];
@@ -185,44 +218,40 @@ module.exports = {
 
   async checkRole(ctx) {
     const q = await queue(ctx, Q);
-    const { docs, attached } = await rolePolicies(ctx);
-    const tArn = `arn:aws:dynamodb:${ctx.region}:000000000000:table/${TABLE}`;
-    const otherTable = `arn:aws:dynamodb:${ctx.region}:000000000000:table/some-other-table`;
-    const qArn = q?.a.QueueArn || 'x';
+    const statements = await rolePolicies(ctx);
+    const tableArn = name => `arn:aws:dynamodb:${ctx.region}:000000000000:table/${name}`;
+    const required = new Map([[tableArn(TABLE), ['dynamodb:putitem']], [tableArn(LEDGER), ['dynamodb:putitem']],
+      [q?.a.QueueArn, ['sqs:receivemessage', 'sqs:deletemessage', 'sqs:getqueueattributes']]]);
+    const grants = new Map();
+    const scoped = statements.every(s => {
+      if (s.Effect !== 'Allow' || s.Condition || s.NotAction || s.NotResource) return false;
+      const actions = [].concat(s.Action || []).map(a => a.toLowerCase());
+      return [].concat(s.Resource || []).every(r => {
+        if (!actions.every(a => required.get(r)?.includes(a))) return false;
+        grants.set(r, new Set([...(grants.get(r) || []), ...actions]));
+        return true;
+      });
+    });
     const checks = [
-      { name: 'Role payments table par PutItem kar sakta hai', ok: allows(docs, 'dynamodb:PutItem', tArn) },
-      { name: 'Role queue se ReceiveMessage, DeleteMessage, GetQueueAttributes kar sakta hai',
-        ok: ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'].every(a => allows(docs, a, qArn)) },
-      { name: 'Least privilege: doosri tables par PutItem nahi', ok: !allows(docs, 'dynamodb:PutItem', otherTable),
-        detail: allows(docs, 'dynamodb:PutItem', otherTable) ? 'Resource "*" ya bahut khula hai' : '' },
-      { name: 'Least privilege: koi badi managed policy (jaise AdministratorAccess) nahi', ok: !attached.some(p => /Admin|FullAccess|PowerUser/.test(p.PolicyName)),
-        detail: attached.map(p => p.PolicyName).join(', ') },
+      { name: 'Sirf lab ke do tables aur payment queue par zaroori actions diye', ok: scoped },
+      ...[...required].map(([r, actions]) => ({ name: `${r || Q} par ${actions.join(', ')}`,
+        ok: !!r && actions.every(a => grants.get(r)?.has(a)) })),
     ];
     const ok = checks.every(c => c.ok);
     return { ok, checks, verdict: ok ? 'Role ke paas utna hi hai jitna kaam ke liye chahiye.' : 'Abhi theek nahi.' };
   },
 
-  async checkMapping(ctx) {
-    const m = await mapping(ctx);
-    const q = await queue(ctx, Q);
-    const checks = [
-      { name: 'Event source mapping bani (queue → function)', ok: !!m && m.EventSourceArn === q?.a.QueueArn, detail: m ? m.EventSourceArn : 'nahi mili' },
-      { name: 'Enabled hai', ok: !!m && /Enabled|Enabling|Creating/.test(m.State), detail: m?.State },
-      { name: 'Batch size 10 ya kam', ok: !!m && m.BatchSize <= 10, detail: m ? String(m.BatchSize) : '' },
-      { name: 'FunctionResponseTypes mein ReportBatchItemFailures', ok: !!m && (m.FunctionResponseTypes || []).includes('ReportBatchItemFailures') },
-    ];
-    const ok = checks.every(c => c.ok);
-    return { ok, checks, vars: m ? { ESM_UUID: m.UUID } : undefined,
-      verdict: ok ? 'Pipeline judi! Ab asli traffic bhejo.' : 'Abhi theek nahi.' };
-  },
+  checkMapping(ctx) { return checkMapping(ctx, true); },
 
   async load(ctx) {
+    const problem = await buildProblem(ctx, true);
+    if (problem) return problem;
     const t = await traffic(ctx, 'A');
     if (t.ok === false) return t;
     const rows = [
       { label: 'Achhe orders jo charge hue (30 mein se)', value: t.unique, ok: t.unique === 30 },
       { label: 'Double charge (ek order 2 baar)', value: t.doubles, ok: t.doubles === 0 },
-      { label: 'Zehreele orders DLQ mein (4 mein se)', value: t.dlq, ok: t.dlq === 4 },
+      { label: 'Zehreele orders DLQ mein (4 mein se)', value: t.dlq, ok: !t.unexpected && t.dlq === 4 },
       { label: 'Kho gaye achhe orders', value: t.lost, ok: t.lost === 0 },
       { label: 'Queue khaali hone mein', value: t.secs + ' s' + (t.left ? ` (abhi ${t.left} baaki)` : ''), ok: t.left === 0 },
     ];
@@ -232,17 +261,29 @@ module.exports = {
   },
 
   async breakPartial(ctx) {
-    const m = await mapping(ctx);
+    const problem = await buildProblem(ctx, false);
+    if (problem) return problem;
+    const q = await queue(ctx, Q);
+    const m = await mapping(ctx, q?.a.QueueArn);
     if (!m) return { ok: false, verdict: 'Mapping nahi mili.' };
     await ctx.json(['lambda', 'update-event-source-mapping', '--uuid', m.UUID, '--function-response-types', '[]']);
+    let ready = false;
+    for (let i = 0; i < 30; i++) {
+      const current = await mapping(ctx, q.a.QueueArn);
+      if (current?.State === 'Enabled' && !current.FunctionResponseTypes?.length) { ready = true; break; }
+      await ctx.sleep(300);
+    }
+    if (!ready) return { ok: false, verdict: 'Mapping ka badlav abhi taiyaar nahi hai. Dobara chalao.' };
     const t = await traffic(ctx, 'B');
     if (t.ok === false) return t;
     const rows = [
-      { label: 'Achhe orders jo charge hue (30 mein se)', value: t.unique },
-      { label: 'Zehreele orders DLQ mein (4 mein se)', value: t.dlq },
-      { label: 'Double charge', value: t.doubles },
+      { label: 'Achhe orders jo charge hue (30 mein se)', value: t.unique, ok: t.unique === 30 },
+      { label: 'Zehreele orders DLQ mein (4 mein se)', value: t.dlq, ok: t.dlq === 0 && !t.unexpected },
+      { label: 'Double charge', value: t.doubles, ok: t.doubles === 0 },
+      { label: 'Queue mein baaki', value: t.left, ok: t.left === 0 },
     ];
-    return { ok: true, rows, log: ['$ aws lambda update-event-source-mapping --uuid $ESM_UUID --function-response-types []   (kisi ne hata diya)'],
-      verdict: t.dlq === 0 ? 'Zehreele orders DLQ mein nahi pahunche — woh chupchaap gayab ho gaye.' : 'Dekho DLQ ka number.' };
+    const ok = rows.every(r => r.ok);
+    return { ok, rows, log: ['$ aws lambda update-event-source-mapping --uuid $ESM_UUID --function-response-types []   (kisi ne hata diya)'],
+      verdict: ok ? 'Zehreele orders DLQ mein nahi pahunche — woh chupchaap gayab ho gaye.' : 'Is baar prediction jaisa result nahi mila. Queue, mapping aur ledger jaancho.' };
   },
 };

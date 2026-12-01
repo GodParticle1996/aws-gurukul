@@ -7,10 +7,10 @@
  *   setup   { kind:'setup', text, button? }                 → bridge emulator saaf karta hai, phir lab.setup(ctx) chalata hai.
  *           { kind:'setup', reset:false, action:'round2', text } → bina saaf kiye agla chaos round (lab.round2).
  *   predict { kind:'predict', text, options[], answer, why,  → pehle andaaza; phir learner command chalata hai; tab sach.
- *             run:{ cmd, match, say?, expect:[{ want:[cond…], ok?, miss? }, …] } }
- *             match = regex, "raw command + ' ' + $VARS expand kiya command" par chalta hai.
+ *             run:{ cmd, match, say?, publish?, expect:[{ want:[cond…], ok?, miss? }, …] } }
+ *             match = validator ka regex. UI cmd ke arguments aur resource ko CLI ke parsed arguments se milata hai.
  *             expect = kramvaar shartein; har matching command agli shart se milaya jaata hai (miss = hint, ok = ✓ line).
- *             cond: 'ok' · 'empty' (koi Messages/Items nahi) · 'has:<text>' · 'hasnt:<text>' · 'err:<text>' (command fail hona chahiye)
+ *             cond: 'ok' · 'empty' (SQS receive khaali) · 'count:<n>' · 'functionError' · 'has:<text>' · 'hasnt:<text>' · 'err:<text>' (command fail hona chahiye)
  *   quiz    { kind:'quiz', text, options[], answer, why }    → recap sawaal, bina command.
  *   task    { kind:'task', text, action, hints[], button? }  → learner khud fix karta hai; "Check" = lab[action](ctx).
  *   code    { kind:'code', text, action, starter, hints[] }  → editor; "Deploy + test" = lab[action](ctx, { code }).

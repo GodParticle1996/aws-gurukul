@@ -25,6 +25,7 @@ AG.asliLabs.push({
       run: {
         cmd: 'aws sqs receive-message --queue-url $INVOICE_Q --wait-time-seconds 2',
         match: 'receive-message.*(\\$INVOICE_Q|/shopkaro-invoice-q)',
+        publish: true,
         say: 'Publish karne ke baad invoice queue dekho:',
         expect: [{ want: ['empty'], miss: 'Invoice queue mein order dikha? Toh galti pehle hi theek ho gayi — "↺ Lab shuru se" dabao.' }],
       },
@@ -50,7 +51,7 @@ AG.asliLabs.push({
         'Invoice subscription confirm nahi hui thi'],
       answer: 1,
       why: 'Queue policy sirf us Resource par lagti hai jo usme likha hai. Copy-paste mein ARN nahi badla, toh invoice queue ke liye ' +
-        'koi Allow nahi tha. SNS ne bina shor kiye delivery chhod di. Policy copy karo toh Resource aur SourceArn zaroor badlo.',
+        'koi Allow nahi tha. Is test mein invoice queue ko order nahi mila. Resource mein invoice queue ka ARN do. Topic wahi hai, isliye SourceArn bhi wahi rahega.',
     },
     {
       kind: 'setup',
@@ -69,6 +70,7 @@ AG.asliLabs.push({
       run: {
         cmd: 'aws sqs receive-message --queue-url $INVOICE_Q --wait-time-seconds 2',
         match: 'receive-message.*(\\$INVOICE_Q|/shopkaro-invoice-q)',
+        publish: true,
         say: 'Publish karo (upar jaisa command), phir invoice queue dekho:',
         expect: [{ want: ['empty'], miss: 'Order mil gaya? Toh filter pehle se theek hai — "↺ Lab shuru se" dabao.' }],
       },
@@ -81,8 +83,8 @@ AG.asliLabs.push({
         'aur ek OrderCancelled bhejkar jaanchega.',
       action: 'fixFilter',
       hints: [
-        'Subscription ki saari settings dekho: aws sns get-subscription-attributes --subscription-arn $INVOICE_SUB',
-        'Kaunsi setting batati hai ki filter body dekhe ya attributes?',
+        'Subscription par filter kis jagah type dhoondh raha hai?',
+        'aws sns get-subscription-attributes --subscription-arn $INVOICE_SUB se scope dekho.',
         'aws sns set-subscription-attributes --subscription-arn $INVOICE_SUB --attribute-name FilterPolicyScope --attribute-value MessageBody',
       ],
     },
@@ -92,10 +94,10 @@ AG.asliLabs.push({
       options: ['MessageBody', 'MessageAttributes (default)', 'Dono mein se koi bhi — SNS khud dhoondh leta hai'],
       answer: 1,
       why: 'Filter wahi dekhta hai jo scope kehta hai. Attribute mein type ho toh default MessageAttributes; body mein ho toh ' +
-        'MessageBody. SNS dono jagah apne aap nahi dhoondhta.',
+        'MessageBody. AWS par filter badalne ka asar sab jagah pahunchne mein 15 minute tak lag sakte hain.',
     },
   ],
-  takeaway: 'Publish safal ≠ delivery safal. SNS → SQS ke liye queue policy mein sahi Resource aur aws:SourceArn chahiye. ' +
+  takeaway: 'Publish safal ≠ delivery safal. Queue policy mein Resource se queue chuno. aws:SourceArn se SNS ki permission isi topic tak rakho. ' +
     'Filter policy ka scope (attributes ya body) publisher ke format se milao. Galti dhoondhne ka tareeka: jo chal raha hai ' +
     'aur jo nahi chal raha, dono ki config milao.',
 });

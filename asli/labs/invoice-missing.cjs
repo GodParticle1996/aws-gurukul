@@ -2,6 +2,7 @@
 // Lab: Invoice nahi bana (Asli Chaos). SNS → SQS fan-out.
 // Round 1 galti: invoice queue par email queue ki policy copy hui — Resource abhi bhi email queue ka ARN (invoice ke liye koi allow nahi).
 // Round 2 galti: invoice subscription par filter policy, par scope default (MessageAttributes); publisher type body mein bhejta hai.
+const { randomUUID } = require('node:crypto');
 const TOPIC = 'shopkaro-order-events', EMAIL = 'shopkaro-email-q', INVOICE = 'shopkaro-invoice-q';
 
 function policyFor(queueArn, topicArn) {
@@ -46,6 +47,22 @@ async function subFor(ctx, n, queueArn) {
   return subs.find(s => s.Endpoint === queueArn);
 }
 
+async function invoicePolicy(ctx, n) {
+  const a = await ctx.json(['sqs', 'get-queue-attributes', '--queue-url', n.invoice.url, '--attribute-names', 'Policy']);
+  let policy;
+  try { policy = JSON.parse(a.Attributes.Policy); } catch { return false; }
+  const statements = [].concat(policy?.Statement || []);
+  const only = (v, match) => [].concat(v || []).length === 1 && match([].concat(v)[0]);
+  return statements.length > 0 && statements.every(s => {
+    const source = Object.entries(s.Condition || {}).find(([op]) => ['arnequals', 'arnlike', 'stringequals', 'stringlike'].includes(op.toLowerCase()));
+    const arn = Object.entries(source?.[1] || {}).find(([key]) => key.toLowerCase() === 'aws:sourcearn');
+    return s.Effect === 'Allow' && only(s.Resource, r => r === n.invoice.arn) &&
+      only(s.Action, a => String(a).toLowerCase() === 'sqs:sendmessage') &&
+      Object.keys(s.Principal || {}).length === 1 && only(s.Principal?.Service, v => v === 'sns.amazonaws.com') &&
+      only(arn?.[1], v => v === n.topicArn);
+  });
+}
+
 module.exports = {
   async setup(ctx) {
     const log = [];
@@ -73,19 +90,13 @@ module.exports = {
 
   async fixPolicy(ctx) {
     const n = await names(ctx);
-    const a = (await ctx.json(['sqs', 'get-queue-attributes', '--queue-url', n.invoice.url, '--attribute-names', 'Policy'])).Attributes || {};
-    let pol = null;
-    try { pol = JSON.parse(a.Policy); } catch {}
-    const st = [].concat(pol?.Statement || []);
-    const wide = st.some(s => s.Effect === 'Allow' && (s.Principal === '*' || s.Principal?.AWS === '*') && !s.Condition);
-    const res = st.some(s => s.Effect === 'Allow' && [].concat(s.Resource).includes(n.invoice.arn));
-    const got = await probe(ctx, n, [{ type: 'OrderPlaced', orderId: 'T-' + Date.now() % 10000 }]);
+    const scoped = await invoicePolicy(ctx, n);
+    const id = randomUUID();
+    const got = await probe(ctx, n, [{ type: 'OrderPlaced', orderId: id }]);
     const checks = [
-      { name: 'Invoice queue par policy hai', ok: !!pol },
-      { name: 'Policy ka Resource = invoice queue ka ARN', ok: res, detail: res ? '' : 'abhi bhi kisi aur queue ka ARN hai' },
-      { name: 'Policy sabke liye khuli nahi (Principal "*" bina Condition ke nahi)', ok: !wide },
-      { name: 'Asli test: naya order invoice queue tak pahuncha', ok: got.invoice.length === 1, detail: 'invoice ko mile: ' + got.invoice.length },
-      { name: 'Email queue ab bhi chal rahi hai', ok: got.email.length === 1, detail: 'email ko mile: ' + got.email.length },
+      { name: 'Invoice queue par isi topic ke SNS ko SendMessage ki permission hai', ok: scoped },
+      { name: 'Naya order invoice queue tak pahuncha', ok: got.invoice.includes(id) },
+      { name: 'Wahi order email queue tak bhi pahuncha', ok: got.email.includes(id) },
     ];
     const ok = checks.every(c => c.ok);
     return { ok, checks, verdict: ok ? 'Invoice wapas ban rahe hain! SNS ko ab invoice queue mein likhne ki ijaazat hai.' :
@@ -108,12 +119,15 @@ module.exports = {
     const attrs = sub ? (await ctx.json(['sns', 'get-subscription-attributes', '--subscription-arn', sub.SubscriptionArn])).Attributes : {};
     let fp = null;
     try { fp = JSON.parse(attrs.FilterPolicy || 'null'); } catch {}
-    const got = await probe(ctx, n, [{ type: 'OrderPlaced', orderId: 'P-1' }, { type: 'OrderCancelled', orderId: 'C-1' }]);
+    const placed = randomUUID(), cancelled = randomUUID();
+    const got = await probe(ctx, n, [{ type: 'OrderPlaced', orderId: placed }, { type: 'OrderCancelled', orderId: cancelled }]);
     const checks = [
-      { name: 'Filter abhi bhi laga hai (hataya nahi)', ok: !!fp, detail: fp ? JSON.stringify(fp) : 'filter hata diya — ab cancel bhi invoice banayega' },
-      { name: 'OrderPlaced invoice tak pahuncha', ok: got.invoice.includes('P-1'), detail: 'invoice ko mile: ' + (got.invoice.join(', ') || 'kuch nahi') },
-      { name: 'OrderCancelled invoice tak NAHI pahuncha', ok: !got.invoice.includes('C-1') },
-      { name: 'Email queue ko dono mile', ok: got.email.includes('P-1') && got.email.includes('C-1'), detail: 'email ko mile: ' + got.email.join(', ') },
+      { name: 'Filter abhi bhi laga hai (hataya nahi)', ok: Array.isArray(fp?.type) && fp.type.length === 1 && fp.type[0] === 'OrderPlaced', detail: fp ? JSON.stringify(fp) : 'filter hata diya — ab cancel bhi invoice banayega' },
+      { name: 'Filter ka scope MessageBody hai', ok: attrs.FilterPolicyScope === 'MessageBody' },
+      { name: 'Queue policy ab bhi isi topic ke liye hai', ok: await invoicePolicy(ctx, n) },
+      { name: 'OrderPlaced invoice tak pahuncha', ok: got.invoice.includes(placed), detail: 'invoice ko mile: ' + (got.invoice.join(', ') || 'kuch nahi') },
+      { name: 'OrderCancelled invoice tak NAHI pahuncha', ok: !got.invoice.includes(cancelled) },
+      { name: 'Email queue ko dono mile', ok: got.email.includes(placed) && got.email.includes(cancelled), detail: 'email ko mile: ' + got.email.join(', ') },
     ];
     const ok = checks.every(c => c.ok);
     return { ok, checks, verdict: ok ? 'Filter ab sahi jagah (message body) dekh raha hai.' : 'Abhi theek nahi. Laal line dekho.' };
