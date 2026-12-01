@@ -15,6 +15,7 @@
  *   task    { kind:'task', text, action, hints[], button? }  → learner khud fix karta hai; "Check" = lab[action](ctx).
  *   code    { kind:'code', text, action, starter, hints[] }  → editor; "Deploy + test" = lab[action](ctx, { code }).
  *   traffic { kind:'traffic', text, action, hints[] }        → lab[action](ctx) load bhejta hai, scorecard lautata hai.
+ *   task/code/traffic par options+answer+why bhi de sakte ho → pehle andaaza, button baad mein, result ke baad sach.
  * Server action return: { ok, checks?:[{name, ok, detail?}], rows?:[{label, value, ok?}], verdict?, vars?, log?, note? }
  *   setup ko { vars, log, note } lautana chahiye. log = setup ne kaunse commands chalaaye (learner padhta hai).
  *

@@ -329,16 +329,28 @@ AG.asli = (() => {
         const result = el('div', 'asli-result');
         const row = el('div', 'btnrow');
         const b = el('button', 'btn', step.button || (step.kind === 'code' ? 'Deploy + test' : step.kind === 'traffic' ? 'Traffic bhejo' : 'Check karo'));
+        let picked = -1, opts = null;
         b.onclick = async () => {
           result.innerHTML = '';
+          if (step.kind === 'traffic') result.appendChild(el('p', 'muted', '🚦 Traffic chal raha hai — 1–2 minute lag sakte hain…'));
           const res = await action(step.action, editor ? { code: editor.value } : {}, box, b);
+          result.innerHTML = '';
           checkList(result, res);
-          if (res.ok) { b.remove(); hb.remove(); nextBtn(box); }
+          if (res.ok) {
+            b.remove(); hb.remove();
+            if (opts) box.appendChild(reveal(step, picked, opts));
+            nextBtn(box);
+          }
         };
         const hb = el('button', 'btn ghost', 'Hint');
         hb.onclick = () => { if (shown < hints.length) hintBox.appendChild(el('p', 't-hint', '💡 ' + hints[shown++])); if (shown >= hints.length) hb.disabled = true; };
         if (!hints.length) hb.disabled = true;
         row.append(b, hb);
+        if (step.options) {   // pehle andaaza, phir button
+          row.hidden = true;
+          opts = optionsBox(step, i => { picked = i; row.hidden = false; b.focus(); });
+          box.appendChild(opts);
+        }
         box.append(hintBox, row, result);
       }
     }

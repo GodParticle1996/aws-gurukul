@@ -219,6 +219,16 @@ function labCtx(lab) {
       if (!/^[\w.-]+$/.test(name)) throw new Error('bad file name');
       fs.writeFileSync(path.join(ctx.dir, name), typeof content === 'string' ? content : JSON.stringify(content, null, 2));
     },
+    // files = { 'handler.py': '...' } → lab folder mein <name>.zip (Lambda deploy ke liye). Python zipfile se.
+    zip(name, files) {
+      if (!/^[\w.-]+\.zip$/.test(name)) throw new Error('bad zip name');
+      const spec = path.join(ctx.dir, '.zipspec.json');
+      fs.writeFileSync(spec, JSON.stringify({ out: path.join(ctx.dir, name), files }));
+      return new Promise((resolve, reject) => execFile('python3', ['-I', '-c',
+        'import sys,json,zipfile\ns=json.load(open(sys.argv[1]))\nwith zipfile.ZipFile(s["out"],"w",zipfile.ZIP_DEFLATED) as z:\n' +
+        ' for n,c in s["files"].items(): z.writestr(zipfile.ZipInfo(n,(2020,1,1,0,0,0)),c)', spec],
+      { timeout: 20000 }, err => { fs.rmSync(spec, { force: true }); err ? reject(err) : resolve(name); }));
+    },
     stopRegion: stopEmu, startRegion: startEmu,
     sleep: ms => new Promise(r => setTimeout(r, ms)),
   };
