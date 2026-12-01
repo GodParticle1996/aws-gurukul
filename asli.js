@@ -68,7 +68,7 @@ AG.asli = (() => {
     if (token !== navToken) return;
     if (!st) { pill.textContent = '🔴 Emulator nahi mila'; p.appendChild(setupCard()); }
     else {
-      const regions = Object.entries(st.regions).map(([r, v]) => (v.up ? '🟢 ' : '🔴 ') + r).join(' · ');
+      const regions = Object.entries(st.regions).filter(([r, v]) => r !== st.dr || v.up).map(([r, v]) => (v.up ? '🟢 ' : '🔴 ') + r).join(' · ');
       pill.textContent = 'Emulator chalu: ' + regions;
     }
     const list = el('div', 'asli-list');

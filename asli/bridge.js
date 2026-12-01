@@ -26,7 +26,9 @@ const BRIDGE_PORT = Number(process.env.ASLI_PORT || 8791);
 const REGION = process.env.ASLI_REGION || 'ap-south-1';
 // Region drill ke liye do emulators: har "region" ka apna process aur port.
 const REGIONS = { [REGION]: Number(process.env.ASLI_EMU_PORT || 9297) };
-if (process.env.ASLI_EMU2_REGION) REGIONS[process.env.ASLI_EMU2_REGION] = Number(process.env.ASLI_EMU2_PORT || 9299);
+// Region drill ka doosra region (DR). Sirf lab maange tab chalta hai (ctx.startRegion) — RAM bachao.
+const DR_REGION = process.env.ASLI_DR_REGION || 'ap-southeast-1';
+REGIONS[DR_REGION] = Number(process.env.ASLI_DR_PORT || REGIONS[REGION] + 2);
 const EMU_BIN = process.env.ASLI_EMU_BIN || path.join(HERE, '.emulator', 'opt', 'aws-emulator', 'bin', 'aws-emulator');
 const AWS_BIN = process.env.ASLI_AWS_BIN || path.join(HERE, '.venv', 'bin', 'aws');
 const WORK = path.join(HERE, '.work');
@@ -90,7 +92,8 @@ function stopEmu(region) {
 
 /* Region down drill: ek region ka emulator band (state bhi chali jaati hai — asli outage jaisa). */
 async function resetAll() {
-  for (const r of Object.keys(REGIONS)) { await stopEmu(r); await startEmu(r); }
+  for (const r of Object.keys(REGIONS)) await stopEmu(r);
+  await startEmu(REGION);   // DR region sirf lab ke maangne par
   RUN = newRun();
 }
 
@@ -192,8 +195,11 @@ function aws(argv, { lab, timeout = 60000 } = {}) {
     let region;
     try { checkArgs(argv); region = regionOf(argv); }
     catch (e) { return resolve({ code: 2, stdout: '', stderr: e.message }); }
-    if (!emus[region]?.up) return resolve({ code: 3, stdout: '', stderr: `Region ${region} ka emulator chal nahi raha (down).` +
-      ' Could not connect to the endpoint URL.' });
+    if (!emus[region]?.up) {
+      const svc = argv.slice(1).find(a => !a.startsWith('-')) || 'service';
+      return resolve({ code: 255, stdout: '', stderr: `\nCould not connect to the endpoint URL: "https://${svc}.${region}.amazonaws.com/"\n` +
+        `(asli: is region ka emulator band hai — region down)\n` });
+    }
     // awscli v1 AWS_ENDPOINT_URL nahi padhta — endpoint hamesha khud jodo, taaki koi call asli AWS tak na jaaye.
     const args = [...argv.slice(1), '--endpoint-url', `https://127.0.0.1:${REGIONS[region]}`];
     execFile(AWS_BIN, args, { env: cliEnv(region), cwd: labDir(lab), timeout, maxBuffer: MAX_OUT * 4 },
@@ -229,7 +235,8 @@ function labCtx(lab) {
         ' for n,c in s["files"].items(): z.writestr(zipfile.ZipInfo(n,(2020,1,1,0,0,0)),c)', spec],
       { timeout: 20000 }, err => { fs.rmSync(spec, { force: true }); err ? reject(err) : resolve(name); }));
     },
-    stopRegion: stopEmu, startRegion: startEmu,
+    async startRegion(r) { if (!emus[r]?.up) await startEmu(r); },
+    async stopRegion(r) { await stopEmu(r); if (emus[r]) emus[r].up = false; },
     sleep: ms => new Promise(r => setTimeout(r, ms)),
   };
   return ctx;
@@ -307,7 +314,7 @@ async function api(req, res, route) {
   if (route === 'status' && req.method === 'GET') {
     const regions = {};
     for (const [r, port] of Object.entries(REGIONS)) regions[r] = { port, up: !!emus[r]?.up && await health(port) };
-    return sendJson(res, 200, { bridge: 1, run: RUN, region: REGION, regions, cli: await cliVersion(),
+    return sendJson(res, 200, { bridge: 1, run: RUN, region: REGION, dr: DR_REGION, regions, cli: await cliVersion(),
       labs: fs.existsSync(LABS) ? fs.readdirSync(LABS).filter(f => f.endsWith('.cjs')).map(f => f.slice(0, -4)) : [] });
   }
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST chahiye' });
@@ -377,8 +384,11 @@ async function main() {
   if (!fs.existsSync(AWS_BIN)) { console.error('[asli] aws CLI nahi mila: ' + AWS_BIN + ' — asli/start.sh chalao.'); process.exit(1); }
   for (const r of Object.keys(REGIONS)) {
     if (await health(REGIONS[r])) { console.error(`[asli] port ${REGIONS[r]} par pehle se kuch chal raha hai. Use band karo.`); process.exit(1); }
+  }
+  {
+    const r = REGION;
     await startEmu(r);
-    console.log(`[asli] ✅ AWS Emulator (${r}) chalu — https://127.0.0.1:${REGIONS[r]}`);
+    console.log(`[asli] ✅ AWS Emulator (${r}) chalu — https://127.0.0.1:${REGIONS[r]}  (DR region ${DR_REGION} sirf Region drill mein)`);
   }
   server.listen(BRIDGE_PORT, '127.0.0.1', () => {
     console.log(`[asli] ✅ Bridge chalu. Browser mein kholo: http://127.0.0.1:${BRIDGE_PORT}/#asli`);
