@@ -29,7 +29,7 @@ AG.asli = (() => {
     return res.json();
   }
   async function status() {
-    if (location.protocol === 'file:') return null;
+    if (!window.ASLI_BRIDGE) return null;   // bridge index.html mein yeh nishaan daalta hai
     try { return await call('status'); } catch { return null; }
   }
 
@@ -171,6 +171,12 @@ AG.asli = (() => {
         print('t-sys', "Asli AWS CLI chalta hai (aws ...). Shell nahi hai: | ; > kaam nahi karte — '--query' aur '--output text' use karo.");
         print('t-sys', "'ls' · 'cat file.json' · 'edit file.json' = lab folder ki files. Command mein file://file.json likho.");
         print('t-sys', "'vars' = lab ke variables · 'clear' = screen saaf · upar/neeche tir = purane commands.");
+        return;
+      }
+      const unknown = (expand(cmd).match(/\$[A-Z][A-Z0-9_]*/g) || []);
+      if (unknown.length) {
+        print('t-err', 'Variable ' + unknown.join(', ') + ' abhi bana nahi. ' + (Object.keys(vars).length ?
+          "Yeh variables hain: " + Object.keys(vars).map(v => '$' + v).join(' ') : 'Pehle upar wala setup step poora karo.'));
         return;
       }
       running = true; input.disabled = true;

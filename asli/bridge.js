@@ -277,6 +277,9 @@ function serveStatic(req, res) {
     fs.stat(file, (e, st) => {
       if (e || !st.isFile()) return notFound();
       res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...SAFE_HEADERS });
+      // App ko batao ki bridge ke through khula hai (warna app /asli/api ko poochta hi nahi)
+      if (file === path.join(ROOT_REAL, 'index.html'))
+        return res.end(fs.readFileSync(file, 'utf8').replace('</head>', '<script>window.ASLI_BRIDGE = true;</script></head>'));
       fs.createReadStream(file).pipe(res);
     });
   });
