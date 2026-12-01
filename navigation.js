@@ -49,6 +49,7 @@ AG.nav = (() => {
         case 'sheet': if (!id) return AG.cheatsheet.show(); break;
         case 'search': if (!id) return AG.search.show(); break;
         case 'labs': if (!id) return AG.labHub.show(); break;
+        case 'asli': return id ? AG.asli.open(id) : AG.asli.show();
         case 'mock': if (!id) return AG.mock.show(); break;
         case 'study': if (AG.findLevel(id)) return showIntro(AG.findLevel(id), true); break;
         case 'dojo': if (!id) return showDojo(); break;

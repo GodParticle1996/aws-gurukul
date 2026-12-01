@@ -94,6 +94,7 @@ AG.resume = (() => {
     const fields = {
       practice: validPractice,
       labs: v => AG.labHub.valid(v),
+      asli: v => AG.asli.valid(v),
       mock: v => AG.mock.valid(v),
       xp: count, completed: ids => listOfIds(ids) && ids.every(id => AG.findLevel(id)) && new Set(ids).size === ids.length,
       levelStarts: count, streak: validStreak, dojo: v => mapOf(v, validCard),

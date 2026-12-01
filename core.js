@@ -57,6 +57,7 @@ AG.defaultState = function () {
     soch: {},             // case id -> best number of first-try answers
     resume: null,
     labs: [],
+    asli: {},             // asli AWS lab id -> { step, done, code? }
     practice: { drill: {}, oncall: {}, chaos: {}, seen: {} },   // drill/oncall/chaos ke best score + dekhe hue rounds
     mock: { active: null, history: [] },
     levelStarts: 0,       // for pop-quiz cadence
@@ -82,6 +83,7 @@ AG.readProgress = function (saved) {
   state.resume = AG.readCheckpoint(saved.resume);
   if (AG.labHub?.valid(saved.labs)) state.labs = saved.labs.slice();
   if (saved.mock && AG.mock?.valid(saved.mock)) state.mock = saved.mock;
+  if (AG.asli?.valid(saved.asli)) state.asli = saved.asli;
   if (Array.isArray(saved.completed))
     state.completed = [...new Set(saved.completed.filter(id => typeof id === 'string' && id))];
   if (record(saved.stars))

@@ -131,6 +131,11 @@ function showHome(backupNotice) {
   soch.onclick = () => AG.showSoch();
   appEl.appendChild(soch);
 
+  const asli = el('button', 'feat-card asli-link', '<span class="strip-icon">🧪</span><span><b>Asli AWS</b><span class="strip-sub">' +
+    AG.asliLabs.length + ' labs · Asli AWS API par haath se: pehle socho, phir chalao.</span></span>');
+  asli.onclick = () => AG.asli.show();
+  appEl.appendChild(asli);
+
   appEl.appendChild(AG.mock.home());
   const tools = el('nav', 'btnrow study-tools');
   tools.setAttribute('aria-label', 'Padhai ke tools');

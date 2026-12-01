@@ -24,3 +24,8 @@ docker-labs/**/.lab/
 
 # Local audit captures and browser screenshots (persist across /tmp resets).
 .overhaul-evidence/
+
+# Asli AWS (AWS Emulator) local files
+asli/.emulator/
+asli/.venv/
+asli/.work/

@@ -1,0 +1,316 @@
+/* 🧪 Asli AWS — asli AWS Emulator par labs (asli/bridge.js ke through).
+ * Lab data: AG.asliLabs (data-asli-labs.js). Server side setup/check: asli/labs/<id>.cjs.
+ * Step kinds: setup · predict · task · quiz · code · traffic (har ek ka shape data file ke header mein). */
+AG.asli = (() => {
+  const API = '/asli/api/';
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+
+  async function call(route, body) {
+    const res = await fetch(API + route, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'X-Asli': '1', 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!res.ok) throw new Error('bridge ' + res.status);
+    return res.json();
+  }
+  async function status() {
+    if (location.protocol === 'file:') return null;
+    try { return await call('status'); } catch { return null; }
+  }
+
+  function progress(id) {
+    AG.state.asli = AG.state.asli || {};
+    return AG.state.asli[id] || (AG.state.asli[id] = { step: 0, done: false });
+  }
+
+  /* ---------- setup card (jab bridge nahi mila) ---------- */
+  function setupCard() {
+    const box = el('section', 'asli-setup');
+    box.append(el('h3', '', 'Asli AWS abhi band hai'),
+      el('p', '', 'Yeh labs asli AWS Emulator par chalte hain. Emulator tumhare laptop par chalta hai. AWS account ya bill nahi lagta.'),
+      el('p', '', 'Repo ke root folder se yeh command chalao (pehli baar ~240 MB download, 2–3 minute):'));
+    const pre = el('pre', 'dk-cmd', './asli/start.sh');
+    box.append(pre, el('p', '', 'Phir browser mein yeh kholo:'));
+    const a = el('a', '', 'http://127.0.0.1:8791/#asli'); a.href = 'http://127.0.0.1:8791/#asli';
+    box.append(a, el('p', 'muted', 'Sirf Linux ya WSL par. Ctrl+C se band karo — band karte hi emulator ka saara data mit jaata hai.'));
+    return box;
+  }
+
+  /* ---------- hub ---------- */
+  async function show() {
+    AG.session = null; AG.nav.set('asli');
+    appEl.innerHTML = '';
+    const p = el('section', 'panel asli-hub');
+    const home = el('button', 'btn small ghost', '← Home'); home.onclick = () => showHome();
+    p.append(home, el('h2', '', '🧪 Asli AWS'),
+      el('p', '', 'Asli AWS API par haath se karo: pehle socho, phir command chalao, aur dekho asli AWS kya kehta hai.'));
+    const pill = el('p', 'asli-pill', 'Emulator dhoondh rahe hain…');
+    p.appendChild(pill);
+    appEl.appendChild(p); window.scrollTo(0, 0);
+    const st = await status();
+    if (!st) { pill.textContent = '🔴 Emulator nahi mila'; p.appendChild(setupCard()); }
+    else {
+      const regions = Object.entries(st.regions).map(([r, v]) => (v.up ? '🟢 ' : '🔴 ') + r).join(' · ');
+      pill.textContent = 'Emulator chalu: ' + regions;
+    }
+    const list = el('div', 'asli-list');
+    for (const lab of AG.asliLabs) {
+      const pr = progress(lab.id);
+      const card = el('button', 'feat-card asli-card' + (pr.done ? ' done' : ''));
+      const icon = el('span', 'strip-icon', lab.icon);
+      const body = el('span');
+      body.append(el('b', '', lab.title + (pr.done ? ' ✅' : '')),
+        el('span', 'strip-sub', lab.kindLabel + ' · ' + lab.minutes + ' min · ' + lab.pitch));
+      card.append(icon, body);
+      card.disabled = !st;
+      card.onclick = () => open(lab.id);
+      list.appendChild(card);
+    }
+    p.appendChild(list);
+  }
+
+  /* ---------- lab page ---------- */
+  async function open(id) {
+    const lab = AG.asliLabs.find(l => l.id === id);
+    if (!lab) return show();
+    const st = await status();
+    if (!st) return show();
+    AG.session = null; AG.nav.set('asli/' + id);
+    appEl.innerHTML = '';
+    const pr = progress(id);
+    const vars = {};
+    const page = el('section', 'panel asli-lab');
+    const back = el('button', 'btn small ghost', '← Asli AWS'); back.onclick = () => show();
+    page.append(back, el('h2', '', lab.icon + ' ' + lab.title), el('p', 'asli-story', lab.story));
+    const dots = el('div', 'asli-dots');
+    const stepBox = el('div', 'asli-step');
+    const varBox = el('div', 'asli-vars');
+    page.append(dots, stepBox, varBox);
+
+    /* terminal */
+    const term = el('div', 'terminal');
+    const bar = el('div', 'term-bar');
+    bar.append(el('span', 'dot'), el('span', 'dot'), el('span', 'dot'), el('span', '', 'asli aws · ' + st.region));
+    const out = el('div', 'term-out');
+    out.setAttribute('aria-live', 'polite');
+    const inRow = el('div', 'term-in');
+    const input = el('input');
+    input.setAttribute('aria-label', 'aws command'); input.placeholder = 'aws sqs list-queues';
+    input.autocomplete = 'off'; input.spellcheck = false;
+    inRow.append(el('span', 'ps1', '$'), input);
+    term.append(bar, out, inRow);
+    page.appendChild(term);
+    appEl.appendChild(page); window.scrollTo(0, 0);
+
+    const print = (cls, text) => { out.appendChild(el('div', cls, text)); out.scrollTop = out.scrollHeight; };
+    const history = []; let hIdx = 0; let running = false;
+    const listeners = [];   // predict steps sunte hain ki kaunsa command chala
+
+    function showVars() {
+      varBox.innerHTML = '';
+      const names = Object.keys(vars);
+      if (!names.length) return;
+      varBox.appendChild(el('span', 'muted', 'Variables (command mein $NAAM likho): '));
+      for (const n of names) {
+        const chip = el('button', 'asli-chip', '$' + n);
+        chip.title = vars[n];
+        chip.onclick = () => { input.value += (input.value && !input.value.endsWith(' ') ? ' ' : '') + '$' + n; input.focus(); };
+        varBox.appendChild(chip);
+      }
+    }
+    const expand = cmd => cmd.replace(/\$([A-Z][A-Z0-9_]*)/g, (m, n) => (n in vars ? vars[n] : m));
+
+    async function run(raw) {
+      const cmd = raw.trim();
+      if (!cmd || running) return;
+      history.push(cmd); hIdx = history.length;
+      print('t-cmd', cmd);
+      if (cmd === 'clear') { out.innerHTML = ''; return; }
+      if (cmd === 'vars') { Object.entries(vars).forEach(([k, v]) => print('t-sys', '$' + k + ' = ' + v)); return; }
+      if (cmd === 'help') {
+        print('t-sys', "Asli AWS CLI chalta hai (aws ...). Shell nahi hai: | ; > kaam nahi karte — '--query' aur '--output text' use karo.");
+        print('t-sys', "'vars' = lab ke variables · 'clear' = screen saaf · upar/neeche tir = purane commands.");
+        return;
+      }
+      running = true; input.disabled = true;
+      const wait = el('div', 't-sys', '… chal raha hai'); out.appendChild(wait);
+      let r;
+      try { r = await call('run', { cmd: expand(cmd), lab: id }); }
+      catch (e) { r = { code: 1, stdout: '', stderr: 'Bridge se baat nahi hui. Kya ./asli/start.sh abhi bhi chal raha hai?' }; }
+      wait.remove();
+      if (r.stdout) print('t-ok', r.stdout.replace(/\n$/, ''));
+      if (r.stderr) print('t-err', r.stderr.trim());
+      if (!r.stdout && !r.stderr && r.code === 0) print('t-sys', '(koi output nahi — command safal)');
+      running = false; input.disabled = false; input.focus();
+      const seen = cmd + ' ' + expand(cmd);
+      listeners.slice().forEach(fn => fn(seen, r));
+    }
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { const v = input.value; input.value = ''; run(v); }
+      else if (e.key === 'ArrowUp' && hIdx > 0) { input.value = history[--hIdx]; e.preventDefault(); }
+      else if (e.key === 'ArrowDown') { hIdx = Math.min(history.length, hIdx + 1); input.value = history[hIdx] || ''; e.preventDefault(); }
+    });
+    print('t-sys', "Yeh asli AWS CLI hai, emulator par. 'help' likho.");
+
+    /* steps */
+    function drawDots() {
+      dots.innerHTML = '';
+      lab.steps.forEach((s, i) => dots.appendChild(el('span', 'asli-dot' + (i < pr.step ? ' done' : i === pr.step ? ' now' : ''))));
+    }
+    function next() {
+      listeners.length = 0;
+      pr.step++; AG.saveState();
+      draw();
+    }
+    function checkList(box, res) {
+      const ul = el('ul', 'term-tasks');
+      (res.checks || []).forEach(c => {
+        const li = el('li', c.ok ? 'done' : '', c.name + (c.detail ? ' — ' + c.detail : ''));
+        ul.appendChild(li);
+      });
+      box.appendChild(ul);
+      if (res.rows) {
+        const t = el('table', 'asli-score');
+        res.rows.forEach(r => { const tr = el('tr', r.ok === false ? 'bad' : r.ok ? 'good' : ''); tr.append(el('td', '', r.label), el('td', '', String(r.value))); t.appendChild(tr); });
+        box.appendChild(t);
+      }
+      if (res.verdict) box.appendChild(el('p', res.ok ? 'asli-ok' : 'asli-bad', res.verdict));
+    }
+    async function action(name, input, box, btn) {
+      btn.disabled = true; const old = btn.textContent; btn.textContent = 'Ruko…';
+      let res;
+      try {
+        const r = await call('lab/' + id + '/' + name, { input });
+        res = r.ok ? (r.result || {}) : { ok: false, verdict: 'Lab script error: ' + r.error };
+      } catch (e) { res = { ok: false, verdict: 'Bridge se baat nahi hui.' }; }
+      btn.disabled = false; btn.textContent = old;
+      (res.log || []).forEach(line => print('t-sys', line));
+      if (res.vars) { Object.assign(vars, res.vars); showVars(); }
+      return res;
+    }
+    function optionsBox(step, onPick) {
+      const box = el('div', 'asli-opts');
+      step.options.forEach((o, i) => {
+        const b = el('button', 'btn ghost asli-opt', o);
+        b.onclick = () => { box.querySelectorAll('button').forEach(x => { x.disabled = true; }); b.classList.add('picked'); onPick(i, box); };
+        box.appendChild(b);
+      });
+      return box;
+    }
+    function reveal(step, picked, box) {
+      const right = picked === step.answer;
+      box.children[step.answer].classList.add('right');
+      if (!right) box.children[picked].classList.add('wrong');
+      const why = el('div', 'asli-why');
+      why.append(el('b', '', right ? '✅ Andaaza sahi! ' : '❌ Andaaza galat — aur yahi yaad rahega. '), el('span', '', step.why));
+      return why;
+    }
+    function nextBtn(box) {
+      const b = el('button', 'btn', pr.step + 1 < lab.steps.length ? 'Agla step →' : 'Lab poora karo 🎉');
+      b.onclick = next; box.appendChild(b); b.focus();
+    }
+
+    function draw() {
+      drawDots();
+      stepBox.innerHTML = '';
+      if (pr.step >= lab.steps.length) return finish();
+      const step = lab.steps[pr.step];
+      const box = el('div', 'asli-card-step');
+      box.append(el('div', 'asli-kind', step.kind === 'predict' ? '🔮 Pehle socho' : step.kind === 'quiz' ? '🧠 Yaad karo' :
+        step.kind === 'setup' ? '🧰 Taiyaari' : step.kind === 'code' ? '💻 Code' : step.kind === 'traffic' ? '🚦 Load test' : '🛠️ Karo'));
+      box.appendChild(el('p', 'asli-q', step.text));
+      stepBox.appendChild(box);
+
+      if (step.kind === 'setup') {
+        const b = el('button', 'btn', step.button || 'Lab account taiyaar karo');
+        b.onclick = async () => {
+          b.disabled = true;
+          try { await call('reset', { lab: id }); } catch {}
+          print('t-sys', '— emulator saaf kiya (naya account) —');
+          const res = await action('setup', {}, box, b);
+          if (res.ok === false) { checkList(box, res); return; }
+          b.remove();
+          if (res.note) box.appendChild(el('p', 'asli-why', res.note));
+          nextBtn(box);
+        };
+        box.appendChild(b);
+      } else if (step.kind === 'predict' || step.kind === 'quiz') {
+        box.appendChild(optionsBox(step, (picked, opts) => {
+          if (step.kind === 'quiz' || !step.run) { box.appendChild(reveal(step, picked, opts)); return nextBtn(box); }
+          const re = new RegExp(step.run.match);
+          let left = step.run.times || 1;
+          const doIt = el('div', 'asli-run');
+          doIt.append(el('span', '', (step.run.say || 'Ab chalao aur output dekho:') + ' '), el('code', '', step.run.cmd));
+          const paste = el('button', 'btn small ghost', 'Terminal mein daalo');
+          paste.onclick = () => { input.value = step.run.cmd; input.focus(); };
+          doIt.appendChild(paste);
+          if (left > 1) doIt.appendChild(el('span', 'muted', ` (${left} baar)`));
+          box.appendChild(doIt);
+          listeners.push((cmd, r) => {
+            if (left <= 0 || !re.test(cmd) || (r.code !== 0 && !step.run.allowError)) return;
+            if (step.run.needOutput && !r.stdout.trim()) { print('t-hint', '💡 ' + (step.run.emptyHint || 'Khaali aaya — thoda ruk kar dobara chalao.')); return; }
+            if (--left > 0) { doIt.lastChild.textContent = ` (${left} baar aur)`; return; }
+            box.appendChild(reveal(step, picked, opts));
+            nextBtn(box);
+          });
+        }));
+      } else {
+        // task · code · traffic — sabka ek server action hai jo checks/rows/verdict lautata hai
+        let editor = null;
+        if (step.kind === 'code') {
+          editor = el('textarea', 'asli-editor');
+          editor.spellcheck = false; editor.rows = Math.min(24, (step.starter || '').split('\n').length + 2);
+          editor.value = pr.code?.[pr.step] ?? step.starter ?? '';
+          editor.oninput = () => { pr.code = pr.code || {}; pr.code[pr.step] = editor.value; AG.saveState(); };
+          box.appendChild(editor);
+        }
+        const hints = step.hints || [];
+        let shown = 0;
+        const hintBox = el('div', 'asli-hints');
+        const result = el('div', 'asli-result');
+        const row = el('div', 'btnrow');
+        const b = el('button', 'btn', step.button || (step.kind === 'code' ? 'Deploy + test' : step.kind === 'traffic' ? 'Traffic bhejo' : 'Check karo'));
+        b.onclick = async () => {
+          result.innerHTML = '';
+          const res = await action(step.action, editor ? { code: editor.value } : {}, box, b);
+          checkList(result, res);
+          if (res.ok) { b.remove(); hb.remove(); nextBtn(box); }
+        };
+        const hb = el('button', 'btn ghost', 'Hint');
+        hb.onclick = () => { if (shown < hints.length) hintBox.appendChild(el('p', 't-hint', '💡 ' + hints[shown++])); if (shown >= hints.length) hb.disabled = true; };
+        if (!hints.length) hb.disabled = true;
+        row.append(b, hb);
+        box.append(hintBox, row, result);
+      }
+    }
+    function finish() {
+      const box = el('div', 'stage-summary pop');
+      const first = !pr.done;
+      pr.done = true; AG.saveState();
+      const xp = first ? AG.addXP(lab.xp || 60) : 0;
+      box.append(el('div', 'sum-emoji', '🎉'), el('div', 'sum-title', 'Lab poora!' + (xp ? ' +' + xp + ' XP' : '')),
+        el('p', '', lab.takeaway));
+      const again = el('button', 'btn ghost', 'Dobara karo');
+      again.onclick = () => { pr.step = 0; AG.saveState(); open(id); };
+      const hub = el('button', 'btn', 'Agla lab');
+      hub.onclick = () => show();
+      const row = el('div', 'btnrow'); row.append(again, hub);
+      box.appendChild(row);
+      stepBox.appendChild(box);
+    }
+    // Lab beech mein chhoda tha? Account naya hai (emulator restart par data mitta hai), toh setup se shuru karo.
+    if (pr.step > 0 && pr.step < lab.steps.length) { pr.step = 0; AG.saveState(); }
+    if (pr.step >= lab.steps.length) pr.step = 0;
+    draw();
+  }
+
+  function valid(saved) {
+    const rec = v => v && typeof v === 'object' && !Array.isArray(v);
+    return rec(saved) && Object.keys(saved).length <= 64 && Object.values(saved).every(v =>
+      rec(v) && Object.keys(v).every(k => ['step', 'done', 'code'].includes(k)) &&
+      Number.isInteger(v.step) && v.step >= 0 && v.step <= 64 && typeof v.done === 'boolean' &&
+      (v.code === undefined || (rec(v.code) && Object.values(v.code).every(c => typeof c === 'string' && c.length <= 20000))));
+  }
+  return { show, open, valid, status };
+})();
