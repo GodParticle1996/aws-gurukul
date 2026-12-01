@@ -5,7 +5,7 @@ AG.asliLabs.push({
   kindLabel: 'Asli Chaos · 2 round',
   minutes: 20,
   pitch: 'SNS → SQS fan-out mein chhupi galti dhoondho — queue policy aur filter policy',
-  level: 'int-9-sqssns',
+  level: 'sqssns',
   xp: 100,
   story: 'ShopKaro mein har order ek SNS topic par jaata hai. Wahan se do queues ko copy milti hai: email queue aur invoice ' +
     'queue. Kal raat se customers ko email mil rahe hain, par ek bhi invoice nahi bana. Kahin config mein galti chhupi hai.',

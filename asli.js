@@ -3,6 +3,20 @@
  * Step kinds: setup · predict · task · quiz · code · traffic (har ek ka shape data file ke header mein). */
 AG.asli = (() => {
   const API = '/asli/api/';
+  // Code editor: lines na tootein (Python indent), Tab = 4 spaces
+  function codeArea(value) {
+    const ta = document.createElement('textarea');
+    ta.className = 'asli-editor'; ta.spellcheck = false; ta.wrap = 'off'; ta.value = value;
+    ta.addEventListener('keydown', e => {
+      if (e.key !== 'Tab' || e.shiftKey) return;
+      e.preventDefault();
+      const a = ta.selectionStart;
+      ta.value = ta.value.slice(0, a) + '    ' + ta.value.slice(ta.selectionEnd);
+      ta.selectionStart = ta.selectionEnd = a + 4;
+      ta.dispatchEvent(new Event('input'));
+    });
+    return ta;
+  }
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
 
   async function call(route, body) {
@@ -175,7 +189,7 @@ AG.asli = (() => {
     function openEditor(name, content) {
       page.querySelector('.asli-file')?.remove();
       const box = el('div', 'asli-file');
-      const ta = el('textarea', 'asli-editor'); ta.value = content; ta.spellcheck = false;
+      const ta = codeArea(content);
       ta.rows = Math.min(22, Math.max(6, content.split('\n').length + 2));
       ta.setAttribute('aria-label', name);
       const save = el('button', 'btn', 'Save ' + name), cancel = el('button', 'btn ghost', 'Band karo');
@@ -317,8 +331,8 @@ AG.asli = (() => {
         // task · code · traffic — sabka ek server action hai jo checks/rows/verdict lautata hai
         let editor = null;
         if (step.kind === 'code') {
-          editor = el('textarea', 'asli-editor');
-          editor.spellcheck = false; editor.rows = Math.min(24, (step.starter || '').split('\n').length + 2);
+          editor = codeArea('');
+          editor.rows = Math.min(24, (step.starter || '').split('\n').length + 2);
           editor.value = pr.code?.[pr.step] ?? step.starter ?? '';
           editor.oninput = () => { pr.code = pr.code || {}; pr.code[pr.step] = editor.value; AG.saveState(); };
           box.appendChild(editor);

@@ -52,6 +52,14 @@ Diagram gallery: [`gallery.html`](gallery.html) — saare 41 concept visuals ek 
   - 📟 **On-call shift:** asli simulator par ek raat ke jude hue alerts. Dekho → theek karo → pakka karo, phir report card.
   - 🎲 **Chaos round:** swasth account mein ek chhupi config galti. Probe se dhoondho, ek badlaav se theek karo, batao kya toota tha.
 
+- **🧪 Asli AWS** — asli AWS API par haath se (official [AWS Emulator](https://docs.aws.amazon.com/emulator/), laptop par, bill $0):
+  - Ek command: `./asli/start.sh` (Linux/WSL, sudo nahi; pehli baar ~240 MB download). Phir `http://127.0.0.1:8791/#asli` kholo.
+  - `asli/bridge.js` app serve karta hai aur app ke terminal ke `aws ...` commands asli AWS CLI se emulator par chalata hai
+    (shell nahi, sirf `aws`, files sirf lab folder mein, koi call asli AWS tak nahi). Ctrl+C = emulator band, saara data saaf.
+  - 4 labs (ShopKaro order pipeline): 🔮 Zehreela order (pehle socho, phir chalao), 🧨 Invoice nahi bana (asli chaos, 2 round),
+    🏗️ Double charge (khud pipeline banao, phir 40 orders ka load), 💻 Ek kharab order, poora batch? (apna Lambda code).
+  - Naya lab: `data-asli-<id>.js` + `asli/labs/<id>.cjs` (format `data-asli-labs.js` ke header mein); `node validate-asli.js`.
+
 - **Bhoolne ka ilaaj (retention system):**
   - 🧘 **Revision Dojo** — spaced-repetition flashcards (1→3→7→16→35 din intervals);
     complete kiye levels ke concepts + tumhari galtiyan cards ban ke wapas aati hain

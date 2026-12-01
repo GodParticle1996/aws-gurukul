@@ -5,7 +5,7 @@ AG.asliLabs.push({
   kindLabel: 'Banao aur Todo',
   minutes: 30,
   pitch: 'Khud SQS → Lambda → DynamoDB payment pipeline banao, phir 40 orders ka load bhejo',
-  level: 'int-9-sqssns',
+  level: 'sqssns',
   xp: 140,
   story: 'ShopKaro ka payment function (shopkaro-pay) taiyaar hai: har order ko DynamoDB mein likhta hai aur gateway se ' +
     'charge karta hai. Baaki pipeline tum banaoge. Phir bridge 40 orders bhejega — 30 achhe, 6 dobara aaye (retry), aur ' +

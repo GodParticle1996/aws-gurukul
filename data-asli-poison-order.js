@@ -5,7 +5,7 @@ AG.asliLabs.push({
   kindLabel: 'Pehle socho, phir chalao',
   minutes: 15,
   pitch: 'SQS visibility timeout, retry aur DLQ — asli queue par',
-  level: 'int-9-sqssns',
+  level: 'sqssns',
   xp: 80,
   story: 'ShopKaro ka order #1042 galat pincode ke saath aaya. Har baar consumer use uthata hai aur crash ho jaata hai. ' +
     'Order kahin gaya nahi, par aage bhi nahi badh raha. Har step par pehle andaaza lagao, phir asli queue se poochho.',
