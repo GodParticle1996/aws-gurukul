@@ -269,6 +269,25 @@ AG.asli = (() => {
       return box;
     }
     // expect condition: 'ok' · 'empty' (koi Messages/Items nahi) · 'has:<text>' · 'hasnt:<text>' · 'err:<text>'
+    // Bridge jaisa: quotes hatao, unke andar ki space ek hi word mein rakho.
+    function splitWords(line) {
+      const out = []; let cur = '', quote = null, has = false;
+      for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (quote) {
+          if (c === quote) quote = null;
+          else if (c === '\\' && quote === '"' && (line[i + 1] === '"' || line[i + 1] === '\\')) cur += line[++i];
+          else cur += c;
+          continue;
+        }
+        if (c === "'" || c === '"') { quote = c; has = true; continue; }
+        if (c === '\\' && i + 1 < line.length) { cur += line[++i]; has = true; continue; }
+        if (/\s/.test(c)) { if (has) { out.push(cur); cur = ''; has = false; } continue; }
+        cur += c; has = true;
+      }
+      if (has) out.push(cur);
+      return out;
+    }
     // These prediction commands have single-value options and, for invoke, one output file.
     function predictionArgs(words) {
       const opts = {}, pos = [];
@@ -338,7 +357,7 @@ AG.asli = (() => {
       } else if (step.kind === 'predict' || step.kind === 'quiz') {
         box.appendChild(optionsBox(step, (picked, opts) => {
           if (step.kind === 'quiz' || !step.run) { box.appendChild(reveal(step, picked, opts)); return nextBtn(box); }
-          const expected = predictionArgs(expand(step.run.cmd).split(/\s+/));
+          const expected = predictionArgs(splitWords(expand(step.run.cmd)));
           const expectedOp = JSON.stringify(JSON.parse(expected)[0]);
           let nearMissShown = false;
           let published = false;
