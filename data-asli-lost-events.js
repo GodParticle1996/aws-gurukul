@@ -69,7 +69,7 @@ AG.asliLabs.push({
       answer: 1,
       why: 'Replay events ko bus par wapas bhejta hai, aur bus ki saari matching rules unhe dobara pakadti hain. Destination mein ' +
         'FilterArns se rules chuno. Har replayed event mein "replay-name" field hota hai, aur consumer phir bhi orderId se ' +
-        'idempotent hona chahiye.',
+        'idempotent hona chahiye (wahi order do baar aaye toh bhi invoice ek hi bane).',
       action: 'checkReplay',
       hints: [
         'Replay ko kaise bataoge ki sirf ek rule ko bhejna hai?',
@@ -84,12 +84,12 @@ AG.asliLabs.push({
       text: 'Agli baar yeh galti jaldi kaise pakdein? Do alag galtiyaan: (1) pattern match nahi hua, (2) match hua par queue ' +
         'policy ne SendMessage rok diya. Kaunsi metrics batayengi?',
       options: ['Dono mein put-events ka FailedEntryCount badhega',
-        '(1) invoice-rule ki Invocations 0 par gir jaayegi; (2) invoice-rule ki FailedInvocations badhegi',
+        '(1) invoice-rule ki Invocations badhna band ho jaayegi; (2) invoice-rule ki FailedInvocations badhegi',
         'Dono mein SQS ka NumberOfMessagesSent badhega'],
       answer: 1,
       why: 'FailedEntryCount sirf batata hai ki bus ne event liya ya nahi. Rule ke apne metrics (namespace AWS/Events, dimension ' +
-        'RuleName) asli haal batate hain: match nahi hua → Invocations 0; target tak nahi pahuncha → FailedInvocations. ' +
-        'Invocations par alarm lagao jo missing data ko bhi problem maane, aur target par DLQ lagao taaki fail hue events bachein.',
+        'RuleName) asli haal batate hain: match nahi hua → Invocations badhna band; target tak nahi pahuncha → FailedInvocations. ' +
+        'FailedInvocations > 0 par alarm lagao, aur target par DLQ lagao taaki fail hue events bachein.',
     },
   ],
   takeaway: 'EventBridge pattern exact match hai — ek space ya capital letter bhi event chhudwa deta hai, aur koi error nahi aata. ' +

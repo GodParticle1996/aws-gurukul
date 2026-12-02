@@ -173,7 +173,7 @@ AG.asli = (() => {
         return openEditor(fileCmd[2], r.content || '');
       }
       if (cmd === 'help') {
-        print('t-sys', "Lab ke SQS, SNS, DynamoDB, IAM aur Lambda commands yahan chalte hain. Shell nahi hai: | ; > kaam nahi karte — '--query' aur '--output text' use karo.");
+        print('t-sys', "Lab ke SQS, SNS, DynamoDB, IAM, Lambda, EventBridge, Step Functions, CloudWatch aur KMS commands yahan chalte hain. Shell nahi hai: | ; > kaam nahi karte — '--query' aur '--output text' use karo.");
         print('t-sys', "'ls' · 'cat file.json' · 'edit file.json' = lab folder ki files. Command mein file://file.json likho.");
         print('t-sys', "'vars' = lab ke variables · 'clear' = screen saaf · upar/neeche tir = purane commands.");
         return;

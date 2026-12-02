@@ -173,8 +173,8 @@ function labArgv(words) {
 function checkArgs(argv, dir) {
   if (argv[0] !== 'aws') throw new Error("Yahan sirf 'aws ...' commands chalte hain.");
   if (!Object.hasOwn(OPERATIONS, argv[1]) || !OPERATIONS[argv[1]].split(' ').includes(argv[2]))
-    throw new Error(`Is lab mein "aws ${argv[1] || ''} ${argv[2] || ''}" nahi chalta. Lab ke SQS, SNS, DynamoDB, IAM, Lambda aur ` +
-      'Logs ke commands chalte hain — hints dekho.');
+    throw new Error(`Is lab mein "aws ${argv[1] || ''} ${argv[2] || ''}" nahi chalta. Lab ke SQS, SNS, DynamoDB, IAM, Lambda, Logs, ` +
+      'EventBridge, Step Functions, CloudWatch aur KMS ke commands chalte hain — hints dekho.');
   const invoke = argv[1] === 'lambda' && argv[2] === 'invoke';
   let outfile = null;
   const seen = new Set();

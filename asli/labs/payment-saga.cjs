@@ -60,7 +60,7 @@ function template(ctx) {
   const d = v1(ctx);
   d.Comment = 'ShopKaro payment saga v2 — TODO bharo';
   d.States.ChargePayment = { Type: 'Task', Resource: fnArn(ctx, 'charge'),
-    Retry: 'TODO: kis error par, kitni baar (max 4), kitne gap se (1–3 s)?',
+    Retry: 'TODO: kis error par, kitni baar (3; lab mein 4 se zyada nahi), kitne gap se (1–3 s)?',
     Catch: 'TODO: retry ke baad bhi fail ho toh ReleaseStock. Input ka orderId mat khona!',
     Next: 'Ship' };
   d.States.ReleaseStock = { Type: 'Task', Resource: fnArn(ctx, 'release'), Next: 'PaymentFailed' };
@@ -115,7 +115,14 @@ const isLeak = r => r.status !== 'SUCCEEDED' && r.reserved;
 function retryRules(def) {
   const ch = def?.States?.ChargePayment || {};
   const retry = Array.isArray(ch.Retry) ? ch.Retry : [];
-  return { retry, ok: retry.length > 0 && retry.every(r => (r.IntervalSeconds ?? 1) <= 3 && (r.MaxAttempts ?? 3) <= 4) };
+  // Sabse bura intezaar: har retry ka gap (Interval × Backoff^k, MaxDelaySeconds tak) jodo. Lab ki 90 s deadline ke andar rahe.
+  const wait = r => {
+    let t = 0;
+    for (let k = 0; k < (r.MaxAttempts ?? 3); k++) t += Math.min((r.IntervalSeconds ?? 1) * (r.BackoffRate ?? 2) ** k, r.MaxDelaySeconds ?? Infinity);
+    return t;
+  };
+  const worst = retry.reduce((m, r) => Math.max(m, wait(r)), 0);
+  return { retry, worst, ok: retry.length > 0 && worst <= 45 && retry.every(r => (r.IntervalSeconds ?? 1) <= 3 && (r.MaxAttempts ?? 3) <= 4) };
 }
 
 async function checkBuild(ctx) {
@@ -125,14 +132,16 @@ async function checkBuild(ctx) {
   const [flaky, declined, exhausted] = await runOrders(ctx, [
     order('FLAKY', { gatewayTimeouts: 2 }), order('DECLINED', { card: 'declined' }), order('DOWN', { gatewayTimeouts: 9 })]);
   const checks = [
-    { name: 'ChargePayment par Retry hai (lab speed: gap ≤ 3 s, MaxAttempts ≤ 4)', ok: rules.ok,
-      detail: rules.retry.length ? JSON.stringify(rules.retry.map(r => r.ErrorEquals)) : 'Retry nahi mila' },
+    { name: 'ChargePayment par Retry hai (lab speed: pehla gap ≤ 3 s, MaxAttempts ≤ 4, kul intezaar ≤ 45 s)', ok: rules.ok,
+      detail: rules.retry.length ? `${JSON.stringify(rules.retry.map(r => r.ErrorEquals))}, kul intezaar ~${Math.round(rules.worst)} s`
+        : 'Retry nahi mila — machine abhi v1 hai? update-state-machine chalaya?' },
     { name: 'Gateway 2 baar timeout → retry se payment ho gaya', ok: flaky.status === 'SUCCEEDED', detail: `${flaky.status}, ${flaky.tries} koshish` },
     { name: 'Declined card par dobara charge NAHI kiya (sirf 1 koshish)', ok: declined.tries === 1, detail: `${declined.tries} koshish` },
     { name: 'Declined → stock release, execution PaymentFailed', ok: declined.status === 'FAILED' && declined.error === 'PaymentFailed' && !declined.reserved,
       detail: `${declined.status} ${declined.error}${declined.reserved ? ', stock atka' : ''}` },
     { name: 'Retries khatam (gateway down) → bhi stock release, PaymentFailed', ok: exhausted.status === 'FAILED' && exhausted.error === 'PaymentFailed' && !exhausted.reserved,
-      detail: `${exhausted.status} ${exhausted.error}, ${exhausted.tries} koshish${exhausted.reserved ? ', stock atka' : ''}` },
+      detail: exhausted.status === 'RUNNING' ? `abhi tak chal raha hai (${exhausted.tries} koshish) — retry ka gap bahut bada hai`
+        : `${exhausted.status} ${exhausted.error}, ${exhausted.tries} koshish${exhausted.reserved ? ', stock atka' : ''}` },
   ];
   return { ok: checks.every(c => c.ok), checks };
 }
@@ -221,11 +230,15 @@ module.exports = {
     if (!Array.isArray(catches) || !catches.length) return { ok: false, verdict: 'ChargePayment par Catch nahi mila. Pehle Banao wala step poora karo.' };
     const original = JSON.stringify(def);
     catches.forEach(c => delete c.ResultPath);
-    await ctx.json(['stepfunctions', 'update-state-machine', '--state-machine-arn', smArn(ctx), '--definition', JSON.stringify(def)]);
-    await ctx.sleep(500);
-    const res = await runOrders(ctx, [order('DECLINED', { card: 'declined' }), order('DECLINED', { card: 'declined' }), order('DOWN', { gatewayTimeouts: 9 })]);
-    // Learner ka design wapas lagao, taaki lab ke baad bhi saga theek rahe.
-    await ctx.json(['stepfunctions', 'update-state-machine', '--state-machine-arn', smArn(ctx), '--definition', original]);
+    let res;
+    try {
+      await ctx.json(['stepfunctions', 'update-state-machine', '--state-machine-arn', smArn(ctx), '--definition', JSON.stringify(def)]);
+      await ctx.sleep(500);
+      res = await runOrders(ctx, [order('DECLINED', { card: 'declined' }), order('DECLINED', { card: 'declined' }), order('DOWN', { gatewayTimeouts: 9 })]);
+    } finally {
+      // Learner ka design wapas lagao (beech mein error aaye tab bhi), taaki lab ke baad bhi saga theek rahe.
+      await ctx.json(['stepfunctions', 'update-state-machine', '--state-machine-arn', smArn(ctx), '--definition', original]);
+    }
     const leaked = res.filter(isLeak).length;
     const errors = [...new Set(res.map(r => r.error))].join(', ');
     const rows = [

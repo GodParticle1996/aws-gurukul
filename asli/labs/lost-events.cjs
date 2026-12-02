@@ -17,6 +17,20 @@ const entry = (detailType, orderId, source = SOURCE) =>
   ({ Source: source, DetailType: detailType, Detail: JSON.stringify({ orderId, amount: 499 }), EventBusName: BUS });
 const isoNow = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 
+// Queue ke messages padho bina delete kiye (5 s ke liye chhupao, phir wapas dikhte hain). Check beech mein toote toh saboot bacha rahe.
+// handles: fail hone par inhi se delete karo (chhupe messages drain ko nahi dikhte).
+async function peek(ctx, url, handles = []) {
+  const got = [], seen = new Set();
+  for (let i = 0; i < 8; i++) {
+    const r = await ctx.json(['sqs', 'receive-message', '--queue-url', url, '--max-number-of-messages', '10', '--wait-time-seconds', '1',
+      '--visibility-timeout', '5']);
+    const msgs = (r.Messages || []).filter(m => !seen.has(m.MessageId));
+    if (!msgs.length) break;
+    for (const m of msgs) { seen.add(m.MessageId); handles.push([url, m.ReceiptHandle]); try { got.push(JSON.parse(m.Body)); } catch { got.push({}); } }
+  }
+  return got;
+}
+
 async function names(ctx) {
   const q = async n => {
     const url = (await ctx.json(['sqs', 'get-queue-url', '--queue-name', n])).QueueUrl;
@@ -101,21 +115,23 @@ module.exports = {
     const targets = (await ctx.json(['events', 'list-targets-by-rule', '--rule', INVOICE_RULE, '--event-bus-name', BUS])).Targets || [];
     // Asli test: chaar naye events, unique ids ke saath.
     const id = () => 'TEST-' + randomUUID().slice(0, 8);
-    const ids = { placed: id(), placedNew: id(), cancelled: id(), other: id() };
+    const ids = { placed: id(), placedNew: id(), cancelled: id(), shipped: id(), other: id() };
     await drain(ctx, n.invoice.url); await drain(ctx, n.email.url);
     await put(ctx, [entry('OrderPlaced', ids.placed), entry('Order Placed', ids.placedNew), entry('Order Cancelled', ids.cancelled),
-      entry('Order Placed', ids.other, 'shopkaro.marketing')]);
+      entry('Order Shipped', ids.shipped), entry('Order Placed', ids.other, 'shopkaro.marketing')]);
     await ctx.sleep(1500);
     const got = (await drain(ctx, n.invoice.url)).map(e => e.detail?.orderId);
     await drain(ctx, n.email.url);
     const checks = [
       { name: 'invoice-rule ENABLED hai aur target abhi bhi invoice queue', ok: n.rule.State === 'ENABLED' && targets.some(t => t.Arn === n.invoice.arn),
         detail: n.rule.State },
-      { name: 'Pattern mein source abhi bhi sirf shopkaro.orders', ok: JSON.stringify(pattern?.source) === JSON.stringify([SOURCE]),
+      { name: 'Pattern mein source abhi bhi sirf shopkaro.orders',
+        ok: [JSON.stringify([SOURCE]), JSON.stringify([{ prefix: SOURCE }])].includes(JSON.stringify(pattern?.source)),
         detail: JSON.stringify(pattern?.source || null) },
       { name: 'Purana naam (OrderPlaced) invoice tak pahuncha', ok: got.includes(ids.placed) },
       { name: 'Naya naam (Order Placed) invoice tak pahuncha', ok: got.includes(ids.placedNew) },
       { name: 'Order Cancelled invoice tak NAHI pahuncha', ok: !got.includes(ids.cancelled) },
+      { name: 'Order Shipped invoice tak NAHI pahuncha (sirf do sahi naam chalne chahiye, baaki sab nahi)', ok: !got.includes(ids.shipped) },
       { name: 'Doosre source (shopkaro.marketing) ka event invoice tak NAHI pahuncha', ok: !got.includes(ids.other) },
     ];
     const ok = checks.every(c => c.ok);
@@ -129,25 +145,42 @@ module.exports = {
     for (let i = 0; i < 30 && replays.some(r => ['STARTING', 'RUNNING'].includes(r.State)); i++) { await ctx.sleep(1000); replays = await list(); }
     if (!replays.length) return { ok: false, verdict: 'Abhi koi replay nahi chala. Pehle aws events start-replay chalao.' };
     await ctx.sleep(2000);
-    const invoice = await drain(ctx, n.invoice.url), email = await drain(ctx, n.email.url);
+    // Sirf replay se aaye messages gino (unmein "replay-name" hota hai) — haath se bheje messages nahi.
+    const handles = [];
+    const invoice = (await peek(ctx, n.invoice.url, handles)).filter(e => e['replay-name']);
+    const email = await peek(ctx, n.email.url, handles);
     const count = {};
     invoice.forEach(e => { const id = e.detail?.orderId; count[id] = (count[id] || 0) + 1; });
     const restored = LOST.filter(id => count[id] >= 1).length;
     const extra = invoice.length - restored;
     const emailedAgain = email.filter(e => e['replay-name']).length;
     const done = replays.filter(r => r.State === 'COMPLETED').length;
+    const used = [...new Set(invoice.map(e => e['replay-name']))];
+    const filters = [];
+    for (const name of used) filters.push((await ctx.json(['events', 'describe-replay', '--replay-name', name])).Destination?.FilterArns || []);
+    const filterOk = filters.length > 0 && filters.every(f => f.length === 1 && f[0] === n.rule.Arn);
+    const emailRule = await ctx.json(['events', 'describe-rule', '--name', EMAIL_RULE, '--event-bus-name', BUS]);
+    const emailTargets = (await ctx.json(['events', 'list-targets-by-rule', '--rule', EMAIL_RULE, '--event-bus-name', BUS])).Targets || [];
+    const emailRuleOk = emailRule.State === 'ENABLED' && emailTargets.some(t => t.Arn === n.email.arn);
     const rows = [
-      { label: 'Khoye invoices wapas bane (5 mein se)', value: restored, ok: restored === LOST.length },
+      { label: 'Khoye invoices wapas bane (5 mein se, replay se)', value: restored, ok: restored === LOST.length },
       { label: 'Extra / dobara invoice (purane ya duplicate)', value: extra, ok: extra === 0 },
       { label: 'Customers ko dobara email', value: emailedAgain, ok: emailedAgain === 0 },
+      { label: 'Replay ka FilterArns = sirf invoice-rule', value: filterOk ? 'haan' : JSON.stringify(filters[0] || null), ok: filterOk },
+      { label: 'email-rule abhi bhi ENABLED (naye orders ke email chalte rahein)', value: emailRule.State, ok: emailRuleOk },
       { label: 'Replays COMPLETED', value: `${done}/${replays.length}`, ok: done === replays.length },
     ];
     const ok = rows.every(r => r.ok);
     let verdict = 'Sahi replay! Sirf khoye orders, sirf invoice rule ko.';
     if (!ok) {
-      verdict = emailedAgain ? 'Replay saari rules ko gaya — customers ko email dobara chale gaye. FilterArns se sirf invoice-rule chuno.'
+      verdict = !emailRuleOk ? 'email-rule band hai ya uska target hata — naye customers ko email nahi jaayega. Use wapas chalu karo ' +
+          '(aws events enable-rule), aur replay mein FilterArns se sirf invoice-rule chuno.'
+        : emailedAgain ? 'Replay saari rules ko gaya — customers ko email dobara chale gaye. FilterArns se sirf invoice-rule chuno.'
+        : !filterOk && restored ? 'Replay mein FilterArns sirf invoice-rule ka ARN hona chahiye ($INVOICE_RULE_ARN).'
         : extra ? 'Window bada tha ya replay do baar chala — kuch invoice dobara bane. $FROM aur $TO ke beech hi replay karo.'
         : 'Saare 5 invoice nahi bane. Kya rule pehle theek hua? Kya window $FROM se $TO hai?';
+      for (const [u, h] of handles) await ctx.json(['sqs', 'delete-message', '--queue-url', u, '--receipt-handle', h]);
+      await drain(ctx, n.invoice.url); await drain(ctx, n.email.url);
       verdict += ' (Dono queues saaf kar di hain — naye replay naam se dobara try karo.)';
     }
     return { ok, rows, verdict };

@@ -7,7 +7,8 @@ AG.asliLabs.push({
   pitch: 'DLQ par alarm laga hai, phir bhi chup — galat metric pakdo aur asli pager bajao',
   level: 'observability',
   xp: 110,
-  story: 'ShopKaro ke payment orders shopkaro-pay-q se aate hain. Jo order baar-baar fail ho, SQS use DLQ (shopkaro-pay-dlq) ' +
+  story: 'ShopKaro ke payment orders shopkaro-pay-q se aate hain. Jo order baar-baar fail ho, SQS use DLQ (dead-letter queue — ' +
+    'fail hue messages ki alag queue, shopkaro-pay-dlq) ' +
     'mein daal deta hai. Teammate ne DLQ par CloudWatch alarm lagaya, jo SNS topic se on-call ka pager bajata hai. Par kal raat ' +
     '40 orders DLQ mein pade rahe, aur kisi ko pata nahi chala.',
   steps: [
@@ -46,7 +47,8 @@ AG.asliLabs.push({
     },
     {
       kind: 'quiz',
-      text: 'Ek raat payment Lambda hi band ho gaya — koi order fail nahi hua, bas koi padh hi nahi raha. Kya DLQ wala alarm bajega?',
+      text: 'Ek raat kisi ne payment Lambda ka trigger (event source mapping) disable kar diya — koi order fail nahi hua, bas koi ' +
+        'queue se receive hi nahi kar raha. Kya DLQ wala alarm bajega?',
       options: ['Haan — order ruke toh DLQ mein jaayenge',
         'Nahi — koi receive hi nahi kar raha, toh message DLQ tak nahi jaate. Source queue ka ApproximateAgeOfOldestMessage dekho',
         'Haan — Lambda band hone par SQS sab DLQ mein bhej deta hai'],

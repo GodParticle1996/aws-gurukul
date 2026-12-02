@@ -13,16 +13,19 @@ async function depth(ctx, u) {
 async function alarm(ctx) {
   return (await ctx.json(['cloudwatch', 'describe-alarms', '--alarm-names', ALARM])).MetricAlarms?.[0] || null;
 }
-// Pager queue se alarm notifications padho (aur hatao).
-async function pages(ctx) {
+// Pager queue se alarm notifications padho. remove=false: sirf dekho (visibility 0), taaki saboot bacha rahe —
+// check beech mein toot jaaye (page reload) toh agla check bhi wahi message dekhe.
+async function pages(ctx, remove) {
   const u = await url(ctx, PAGER), out = [];
-  for (let i = 0; i < 5; i++) {
-    const r = await ctx.json(['sqs', 'receive-message', '--queue-url', u, '--max-number-of-messages', '10', '--wait-time-seconds', '1']);
-    if (!r.Messages?.length) break;
+  for (let i = 0; i < (remove ? 5 : 3); i++) {
+    const r = await ctx.json(['sqs', 'receive-message', '--queue-url', u, '--max-number-of-messages', '10', '--wait-time-seconds', '1',
+      ...(remove ? [] : ['--visibility-timeout', '0'])]);
+    if (!r.Messages?.length) { if (remove) break; continue; }
     for (const m of r.Messages) {
       try { out.push(JSON.parse(m.Body)); } catch { out.push({}); }
-      await ctx.json(['sqs', 'delete-message', '--queue-url', u, '--receipt-handle', m.ReceiptHandle]);
+      if (remove) await ctx.json(['sqs', 'delete-message', '--queue-url', u, '--receipt-handle', m.ReceiptHandle]);
     }
+    if (!remove) break;
   }
   return out;
 }
@@ -71,7 +74,7 @@ module.exports = {
     }
     const d = await depth(ctx, dlqUrl);
     const a = await waitState(ctx, 'ALARM', 100);
-    const got = (await pages(ctx)).filter(p => p.AlarmName === ALARM && p.NewStateValue === 'ALARM').length;
+    const got = (await pages(ctx, true)).filter(p => p.AlarmName === ALARM && p.NewStateValue === 'ALARM').length;
     const rows = [
       { label: 'DLQ mein messages', value: d, ok: d >= 3 },
       { label: `Alarm ${ALARM} ki state (~100 s baad)`, value: a?.StateValue || '—', ok: a?.StateValue === 'ALARM' },
@@ -91,20 +94,31 @@ module.exports = {
       { name: 'Metric: AWS/SQS ApproximateNumberOfMessagesVisible', ok: a?.Namespace === 'AWS/SQS' && a?.MetricName === 'ApproximateNumberOfMessagesVisible',
         detail: a ? `${a.Namespace} ${a.MetricName}` : '' },
       { name: `Queue: DLQ (${DLQ}), source queue nahi`, ok: dims.QueueName === DLQ && Object.keys(dims).length === 1, detail: dims.QueueName || '' },
+      { name: 'Statistic gehrai naape (Maximum/Sum/Average/Minimum) — SampleCount nahi', ok: ['Maximum', 'Sum', 'Average', 'Minimum'].includes(a?.Statistic),
+        detail: a?.Statistic || a?.ExtendedStatistic || '' },
       { name: 'Ek bhi message ho toh baje (> 0, ya ≥ 1)', ok: !!fires, detail: a ? `${a.ComparisonOperator} ${a.Threshold}` : '' },
       { name: 'Jaldi baje: period 60 s, 1 evaluation period', ok: a?.Period === 60 && a?.EvaluationPeriods === 1, detail: a ? `${a.Period} s × ${a.EvaluationPeriods}` : '' },
       { name: `Alarm action = ${TOPIC} topic, actions on`, ok: !!a && a.ActionsEnabled !== false && (a.AlarmActions || []).includes(topicArn) },
     ];
     if (!checks.every(c => c.ok)) return { ok: false, checks, verdict: 'Abhi theek nahi.' };
     const dlqUrl = await url(ctx, DLQ);
-    const d = await depth(ctx, dlqUrl);
-    if (d < 1) return { ok: false, checks, verdict: 'Config sahi hai, par DLQ khaali hai — test ke liye zehreele orders chahiye. "↺ Lab shuru se" dabao.' };
+    // DLQ khaali dikhe (learner ne receive karke chhupa diya ya purge kiya) toh test ke liye ek zehreela order khud daalo.
+    let added = false;
+    if (await depth(ctx, dlqUrl) < 1) {
+      await ctx.json(['sqs', 'send-message', '--queue-url', dlqUrl, '--message-body', JSON.stringify({ orderId: 'P-TEST', pincode: '00000' })]);
+      added = true;
+    }
     const now = await waitState(ctx, 'ALARM', 150);
-    const got = (await pages(ctx)).filter(p => p.AlarmName === ALARM && p.NewStateValue === 'ALARM');
+    const got = (await pages(ctx, false)).filter(p => p.AlarmName === ALARM && p.NewStateValue === 'ALARM');
+    if (added) checks.push({ name: 'DLQ khaali dikhi — test ke liye ek zehreela order (P-TEST) DLQ mein daala', ok: true });
     checks.push({ name: 'Asli test: alarm ALARM state mein gaya', ok: now?.StateValue === 'ALARM', detail: now?.StateValue });
     checks.push({ name: 'Asli test: on-call ke pager par message pahuncha', ok: got.length > 0,
       detail: got[0]?.NewStateReason ? got[0].NewStateReason.slice(0, 90) + '…' : '' });
     const ok = checks.every(c => c.ok);
-    return { ok, checks, verdict: ok ? 'Pager baja! Ab DLQ mein ek bhi order gira toh kisi ko pata chalega.' : 'Config theek, par alarm nahi baja — thoda ruk kar dobara Check karo.' };
+    const verdict = ok ? 'Pager baja! Ab DLQ mein ek bhi order gira toh kisi ko pata chalega.'
+      : now?.StateValue === 'ALARM' ? 'Alarm baja, par pager queue mein message nahi dikha. Kya tumne pager queue se receive kiya ' +
+        '(message 30 s chhupa rehta hai) ya purge kiya? 30 second ruk kar dobara Check karo.'
+      : 'Config theek, par 150 s mein alarm nahi baja. Metric aane mein der lagti hai — ek minute ruk kar dobara Check karo.';
+    return { ok, checks, verdict };
   },
 };

@@ -7,7 +7,8 @@ AG.asliLabs.push({
   pitch: 'Step Functions mein Retry aur Catch khud likho — kaunsi galti dobara try karein, kahan stock wapas karein',
   level: 'events',
   xp: 130,
-  story: 'ShopKaro ka checkout ek Step Functions state machine hai: ReserveStock (stock rok lo) → ChargePayment (paisa kaato) → ' +
+  story: 'Saga = kai steps ka kaam, jahan beech mein fail hone par pichhle steps ka ulta kaam (jaise stock wapas) chalta hai. ' +
+    'ShopKaro ka checkout ek Step Functions state machine hai: ReserveStock (stock rok lo) → ChargePayment (paisa kaato) → ' +
     'Ship. Payment gateway kabhi-kabhi timeout deta hai, aur kabhi bank card decline karta hai. Abhi machine mein na Retry hai, ' +
     'na Catch. Warehouse wale shikayat kar rahe hain: "stock reserved dikhta hai, par order hai hi nahi!"',
   steps: [
@@ -74,5 +75,7 @@ AG.asliLabs.push({
   ],
   takeaway: 'Retry sirf un galtiyon par jo dobara try karne se theek ho sakti hain (timeout); card decline jaisi galti par nahi. ' +
     'Har ho chuke kaam ka ulta kaam (compensation) Catch se chalao. Catch mein ResultPath "$.error" rakho, warna agla state ' +
-    'input kho deta hai. Retry pehle, Catch baad mein.',
+    'input kho deta hai. Retry pehle, Catch baad mein. Asli payment par charge dobara bhejte waqt idempotency key do (ek hi ' +
+    'order ka charge do baar na kate). Asli AWS mein task arn:aws:states:::lambda:invoke se likhte hain; yeh lab seedha ' +
+    'Lambda ARN use karti hai, taaki design saaf dikhe.',
 });
