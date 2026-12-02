@@ -58,18 +58,27 @@ async function policies(ctx) {
   const attached = (await ctx.json(['iam', 'list-attached-role-policies', '--role-name', ROLE])).AttachedPolicies || [];
   return { names, docs, attached };
 }
-// IAM jaisa wildcard match (* aur ?), action case-insensitive.
-const like = (pat, v, ci) => new RegExp('^' + String(pat).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', ci ? 'i' : '').test(v);
 const list = v => [].concat(v ?? []);
 
-// Least privilege: Allow sirf zaroori actions, sirf apni tables/index par. Deny statements ki chhoot.
+// Least privilege: har Allow mein har (action, resource) jodi zaroori ho. Function orders se ek order padhta hai (GetItem),
+// index se Query karta hai, aur reports mein likhta hai (PutItem). Deny statements ki chhoot.
 function leastPrivilege(ctx, docs, attached) {
-  const okRes = [arn(ctx, ORDERS), `${arn(ctx, ORDERS)}/index/${INDEX}`, `${arn(ctx, ORDERS)}/index/*`, arn(ctx, REPORTS)];
-  const okAct = ['dynamodb:getitem', 'dynamodb:query', 'dynamodb:putitem'];
+  const table = arn(ctx, ORDERS);
+  // Index par GetItem kuch nahi karta (GetItem index par chalta hi nahi), isliye [GetItem, Query] → [table, index] theek hai.
+  const idx = ['dynamodb:query', 'dynamodb:getitem'];
+  const need = { [table]: ['dynamodb:getitem', 'dynamodb:query'], [`${table}/index/${INDEX}`]: idx, [`${table}/index/*`]: idx,
+    [arn(ctx, REPORTS)]: ['dynamodb:putitem'] };
   const allows = Object.values(docs).flatMap(d => list(d.Statement)).filter(s => s.Effect === 'Allow');
-  const bad = allows.filter(s => s.NotAction || s.NotResource || list(s.Action).some(a => !okAct.includes(String(a).toLowerCase())) ||
-    list(s.Resource).some(r => !okRes.includes(r)));
-  return { ok: !bad.length && !attached.length, detail: bad.length ? JSON.stringify(bad[0]).slice(0, 140) : attached.map(p => p.PolicyName).join(', ') };
+  let bad = null;
+  for (const s of allows) {
+    if (s.NotAction || s.NotResource) { bad = 'NotAction/NotResource wali Allow mat likho'; break; }
+    for (const a of list(s.Action)) for (const r of list(s.Resource)) {
+      if (!bad && !(need[r] || []).includes(String(a).toLowerCase())) bad = `"${a}" on "${r.replace(/^arn:aws:dynamodb:[^:]+:\d+:/, '')}" nahi chahiye`;
+    }
+    if (bad) break;
+  }
+  if (bad) return { ok: false, detail: bad + ' — orders table: GetItem/Query, index: Query, reports: PutItem' };
+  return { ok: !attached.length, detail: attached.length ? 'attached policy hatao: ' + attached.map(p => p.PolicyName).join(', ') : '' };
 }
 
 module.exports = {
@@ -116,7 +125,7 @@ module.exports = {
     const checks = [
       { name: 'Report function chala (koi AccessDenied nahi)', ok: !r.error && !r.fnError, detail: short(r) },
       { name: 'Pune ke 2 orders gine (index se Query)', ok: r.body?.puneOrders === 2, detail: String(r.body?.puneOrders ?? '—') },
-      { name: 'Least privilege: sirf GetItem/Query/PutItem, sirf apni tables aur index — koi "*" nahi', ok: lp.ok, detail: lp.detail },
+      { name: 'Least privilege (sirf utni permission jitni chahiye): orders par GetItem/Query, index par Query, reports par PutItem', ok: lp.ok, detail: lp.detail },
     ];
     const ok = checks.every(c => c.ok);
     return { ok, checks, verdict: ok ? 'Report ban gaya! Index ka apna ARN hota hai — table ka ARN use cover nahi karta.' : 'Abhi theek nahi.' };
@@ -133,18 +142,20 @@ module.exports = {
     const r = await invoke(ctx, {});
     const del = await invoke(ctx, { mode: 'delete-test' });
     const { names, docs, attached } = await policies(ctx);
-    const denies = Object.values(docs).flatMap(d => list(d.Statement)).filter(s => s.Effect === 'Deny');
-    const deniesDelete = denies.some(s => list(s.Action).some(a => like(a, 'dynamodb:DeleteItem', true)));
     const lp = leastPrivilege(ctx, docs, attached);
+    const denied = del.body?.delete === 'AccessDeniedException', explicit = denied && /explicit deny/.test(del.body?.message || '');
+    const kept = names.includes('no-deletes');
     const checks = [
       { name: 'Report function chala', ok: !r.error && !r.fnError && r.body?.puneOrders === 2, detail: short(r) },
-      { name: 'Guardrail no-deletes abhi bhi laga hai, aur DeleteItem par Deny hai', ok: names.includes('no-deletes') && deniesDelete },
-      { name: 'Asli test: function ka DeleteItem explicit deny se ruka', ok: del.body?.delete === 'AccessDeniedException' && /explicit deny/.test(del.body?.message || ''),
-        detail: del.body?.delete || short(del) },
+      { name: 'Guardrail policy no-deletes abhi bhi lagi hai (hatayi nahi)', ok: kept },
+      { name: 'Asli test: function ka DeleteItem explicit deny se ruka', ok: explicit,
+        detail: explicit ? 'explicit deny' : denied ? 'sirf implicit deny — Deny ka Action/Resource DeleteItem par nahi lagta' : (del.body?.delete || short(del)) },
       { name: 'Least privilege abhi bhi (Allow mein koi "*" nahi)', ok: lp.ok, detail: lp.detail },
     ];
     const ok = checks.every(c => c.ok);
     return { ok, checks, verdict: ok ? 'Guardrail sahi jagah — delete ruka, report chala.'
-      : !checks[1].ok ? 'Guardrail hata diya ya chhota kar diya? Security team ka maksad tha: delete kabhi nahi.' : 'Abhi theek nahi.' };
+      : !kept ? 'Guardrail hata diya? Security team ko chahiye: delete kabhi nahi. Guardrail wapas lagao aur use sirf chhota karo.'
+      : !explicit ? 'Guardrail ab DeleteItem ko explicit deny se nahi rokta — Deny ka Action DeleteItem par aur Resource orders table par lagna chahiye.'
+      : 'Abhi theek nahi.' };
   },
 };

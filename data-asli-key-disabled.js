@@ -39,7 +39,7 @@ AG.asliLabs.push({
       run: {
         cmd: 'aws kms enable-key --key-id $KEY',
         match: 'kms enable-key',
-        expect: [{ want: ['err:KMSInvalidStateException'], miss: 'Enable ho gaya? Toh deletion pehle hi cancel ho chuki thi.' }],
+        expect: [{ want: ['err:KMSInvalidStateException'], miss: 'Enable ho gaya? Toh deletion pehle hi cancel ho chuki thi. "↺ Lab shuru se" dabao.' }],
       },
       why: 'PendingDeletion wali key ko seedha enable nahi kar sakte. Pehle cancel-key-deletion — tab key Disabled state mein ' +
         'aati hai (Enabled nahi). Phir enable-key.',

@@ -58,9 +58,9 @@ AG.asliLabs.push({
       run: {
         cmd: 'aws lambda invoke --function-name $FN out.json',
         match: 'lambda invoke.*(\\$FN|shopkaro-report)',
-        expect: [{ want: ['functionError'], miss: 'FunctionError nahi aaya — kya guardrail pehle hi badal diya?' }],
+        expect: [{ want: ['functionError'], miss: 'FunctionError nahi aaya — kya guardrail pehle hi badal diya? "↺ Lab shuru se" dabao.' }],
       },
-      why: 'IAM ka niyam: explicit Deny > Allow > (kuch nahi = deny). Kitne bhi Allow jodo, ek matching Deny sab rok deta hai, aur ' +
+      why: 'IAM ka rule: explicit Deny > Allow > (kuch nahi = deny). Kitne bhi Allow jodo, ek matching Deny sab rok deta hai, aur ' +
         'policies ka order koi farak nahi daalta. cat out.json: "with an explicit deny in an identity-based policy". Guardrail ka ' +
         'Action "dynamodb:*Item" hai — yeh DeleteItem ke saath GetItem aur PutItem bhi pakad leta hai.',
     },
@@ -82,10 +82,13 @@ AG.asliLabs.push({
       options: ['Koi Deny dhoondho — kisi ne roka hai', 'Allow ki kami — kisi policy mein yeh action + resource jodna hai',
         'Key policy — DynamoDB mein bhi key policy hoti hai'],
       answer: 1,
-      why: '"no ... policy allows" = kisi ne mana nahi kiya, bas kisi ne ijaazat nahi di — Allow jodo. "with an explicit deny" = ' +
+      why: '"no ... policy allows" = kisi ne mana nahi kiya, bas kisi ne permission nahi di — Allow jodo. "with an explicit deny" = ' +
         'kisi Deny ne roka — wahi Deny dhoondho aur use chhota karo. Error message aadha kaam kar deta hai.',
     },
   ],
-  takeaway: 'GSI ka ARN alag hota hai (table/…/index/…) — policy mein alag se do. Explicit Deny hamesha jeetta hai; Deny mein ' +
-    'wildcard (jaise "*Item") socha-samjha rakho. AccessDenied message padho: "no policy allows" = Allow jodo, "explicit deny" = Deny dhoondho.',
+  takeaway: 'GSI (table ka doosra index, jaise by-city) ka ARN alag hota hai (table/…/index/…) — policy mein alag se do. ' +
+    'Explicit Deny hamesha jeetta hai; Deny mein wildcard (jaise "*Item") socha-samjha rakho. AccessDenied message padho: ' +
+    '"no policy allows" = Allow jodo, "explicit deny" = Deny dhoondho. Guardrail (upar se laga Deny) yahan doosra taala hai — ' +
+    'role mein DeleteItem ka Allow tha hi nahi. Delete BatchWriteItem aur PartiQL se bhi hota hai, toh asli guardrail mein ' +
+    'woh bhi rakho. Asli company mein guardrail aksar SCP hota hai; tab message mein "service control policy" likha aata hai.',
 });
