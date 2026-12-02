@@ -1,4 +1,4 @@
-"""Owned Moto SNS/SQS fan-out, poison redrive, FIFO and durable outbox-intent probe."""
+"""Owned Moto or AWS Emulator (LAB_BACKEND=emulator) SNS/SQS fan-out, poison redrive, FIFO and durable outbox-intent probe."""
 import json
 import logging
 import os
@@ -7,19 +7,19 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import time
 
 ROOT=Path(__file__).resolve().parent;LAB=ROOT/'.lab';LAB.mkdir(exist_ok=True)
 for key in ['AWS_PROFILE','AWS_DEFAULT_PROFILE','AWS_SESSION_TOKEN']:os.environ.pop(key,None)
 os.environ.update(AWS_ACCESS_KEY_ID='test',AWS_SECRET_ACCESS_KEY='test',AWS_SHARED_CREDENTIALS_FILE=str(LAB/'credentials'),AWS_CONFIG_FILE=str(LAB/'config'),AWS_EC2_METADATA_DISABLED='true',AWS_DEFAULT_REGION='ap-south-1',AWS_PAGER='',AWS_MAX_ATTEMPTS='1')
-import boto3
 from botocore.exceptions import ClientError
-from moto.server import ThreadedMotoServer
+sys.path.insert(0,str(ROOT.parent))
+from aws_backend import start_backend
 AWS=shutil.which('aws')
 if not AWS:raise SystemExit('Source docker-labs/env.sh for the existing CLI')
-logging.getLogger('werkzeug').setLevel(logging.ERROR)
-server=ThreadedMotoServer(ip_address='127.0.0.1',port=0,verbose=False);server.start();host,port=server.get_host_and_port();endpoint=f'http://{host}:{port}'
-clients={s:boto3.client(s,endpoint_url=endpoint,region_name='ap-south-1',aws_access_key_id='test',aws_secret_access_key='test') for s in ['sns','sqs','dynamodb']}
+backend=start_backend(LAB);endpoint=backend.endpoint;EMU=backend.emulator
+clients={s:backend.client(s) for s in ['sns','sqs','dynamodb']}
 sns,sqs,ddb=(clients[s] for s in ['sns','sqs','dynamodb'])
 token='lab17-'+str(time.time_ns());ids={'queues':[],'topics':[],'subscriptions':[],'tables':[]};checks=0
 
@@ -47,6 +47,7 @@ def policy(queue,arn,topic):
  cli('sqs','set-queue-attributes','--queue-url',queue,'--attributes',json.dumps({'Policy':json.dumps(doc)}))
 
 def receive(url,maximum=10,visibility=0):
+ backend.settle(1)
  return sqs.receive_message(QueueUrl=url,MaxNumberOfMessages=maximum,VisibilityTimeout=visibility,WaitTimeSeconds=0,MessageSystemAttributeNames=['All'],MessageAttributeNames=['All']).get('Messages',[])
 
 def delete(url,messages):
@@ -69,7 +70,7 @@ def outbox(consumer,message):
   return 'duplicate'
 
 try:
- print('OWNED MOTO '+endpoint,flush=True)
+ print('OWNED '+backend.label+' '+endpoint,flush=True)
  dlq,dlqarn=make_queue('dead',{'MessageRetentionPeriod':'604800'})
  attributes={'VisibilityTimeout':'120','ReceiveMessageWaitTimeSeconds':'20','RedrivePolicy':json.dumps({'deadLetterTargetArn':dlqarn,'maxReceiveCount':'3'})}
  email,emailarn=make_queue('email',attributes);invoice,invoicearn=make_queue('invoice',attributes)
@@ -80,7 +81,8 @@ try:
  probe={'type':'OrderPlaced','eventId':'policy-probe','orderId':'order-probe','total':499}
  cli('sns','publish','--topic-arn',topic,'--message',json.dumps(probe))
  before_policy=[len(receive(q)) for q in [email,invoice]]
- print('POLICY PROBE',json.dumps({'receivedWithoutQueuePolicy':before_policy,'motoGapIfNonzero':True}),flush=True)
+ print('POLICY PROBE',json.dumps({'receivedWithoutQueuePolicy':before_policy,'motoGapIfNonzero':not EMU}),flush=True)
+ if EMU:check(before_policy==[0,0],'AWS contract: SNS cannot write to a queue without a queue policy')
  for q in [email,invoice]:cli('sqs','purge-queue','--queue-url',q)
  policy(email,emailarn,topic);policy(invoice,invoicearn,topic)
  for sub in subs:
@@ -132,7 +134,8 @@ try:
  cli('sqs','send-message','--queue-url',fifo,'--message-body','evt-a1','--message-group-id','customer-a','--message-deduplication-id','evt-a1')
  after_delete=receive(fifo);print('FIFO DEDUP AFTER DELETE',json.dumps({'messages':[r['Body'] for r in after_delete]}),flush=True)
  # AWS keeps the dedup ID for five minutes even after deletion. Moto loses it.
- print('MOTO GAP',json.dumps({'dedupAfterDeleteBroken':bool(after_delete),'awsContract':'same dedup ID suppressed for five minutes even after delete'}),flush=True)
+ if EMU:check(not after_delete,'AWS contract: dedup ID suppressed for five minutes even after delete')
+ else:print('MOTO GAP',json.dumps({'dedupAfterDeleteBroken':bool(after_delete),'awsContract':'same dedup ID suppressed for five minutes even after delete'}),flush=True)
  delete(fifo,after_delete)
  fifo_topic=cli('sns','create-topic','--name',token+'-fanout.fifo','--attributes','{"FifoTopic":"true","ContentBasedDeduplication":"true"}')['TopicArn'];ids['topics'].append(fifo_topic)
  for q,arn in [(fifo,fifoarn),(invoice,invoicearn)]:
@@ -142,7 +145,8 @@ try:
  got_fifo=receive(fifo);got_standard=receive(invoice)
  print('SNS FIFO SUBSCRIBERS',json.dumps({'fifo':[r['Body'] for r in got_fifo],'standard':[r['Body'] for r in got_standard]}),flush=True)
  check([r['Body'] for r in got_fifo]==['fifo-fanout'] and all(r['Body']=='fifo-fanout' for r in got_standard) and got_standard,'FIFO topic supports both queue types; Standard remains at-least-once')
- print('MOTO OBSERVATION duplicate FIFO-topic publishes reached Standard twice; no exactly-once business guarantee',flush=True)
+ if EMU:check(len(got_standard)==1,'AWS contract: FIFO topic dedup ID suppresses the second publish for every subscriber')
+ else:print('MOTO OBSERVATION duplicate FIFO-topic publishes reached Standard twice; no exactly-once business guarantee',flush=True)
  delete(fifo,got_fifo);delete(invoice,got_standard)
  cli('sqs','send-message','--queue-url',invoice,'--message-body','fair-probe','--message-group-id','tenant-1',optional=True)
  fair=receive(invoice);print('STANDARD GROUP PROBE',json.dumps({'received':[r['Body'] for r in fair],'scope':'acceptance only, not fair-queue scheduling measurement'}),flush=True);delete(invoice,fair)
@@ -153,13 +157,13 @@ finally:
   for topic in ids['topics']:cli('sns','delete-topic','--topic-arn',topic,optional=True)
   for q in ids['queues']:cli('sqs','delete-queue','--queue-url',q,optional=True)
   for table in ids['tables']:cli('dynamodb','delete-table','--table-name',table,'--query','TableDescription.TableName',optional=True)
-  queues=sqs.list_queues().get('QueueUrls',[]);topics=sns.list_topics()['Topics'];tables=ddb.list_tables()['TableNames']
-  check(not queues and not topics and not tables,'all owned application resources gone')
+  for _ in range(40 if EMU else 1):
+   queues=sqs.list_queues().get('QueueUrls',[]);topics=sns.list_topics()['Topics'];tables=ddb.list_tables()['TableNames']
+   if not queues and not topics and not tables:break
+   time.sleep(0.5)  # emulator: delete-table/delete-queue thoda der mein poora hota hai (AWS jaisa)
   print('OWNED RESOURCES',json.dumps({'queues':queues,'topics':topics,'tables':tables}),flush=True)
+  check(not queues and not topics and not tables,'all owned application resources gone')
  finally:
-  server.stop();server._server.server_close()
-  try:
-   with socket.create_connection((host,port),timeout=.5):raise AssertionError('owned listener still open')
-  except OSError:pass
-  (LAB/'last-run.json').write_text(json.dumps({'endpoint':endpoint,'listenerClosed':True,'checks':checks,'resources':ids},indent=2))
-  print('OWNED MOTO STOPPED / LISTENER CLOSED',flush=True)
+  closed=backend.stop()
+  (LAB/'last-run.json').write_text(json.dumps({'backend':backend.kind,'endpoint':endpoint,'listenerClosed':True,'checks':checks,'resources':ids},indent=2))
+  print(closed,flush=True)

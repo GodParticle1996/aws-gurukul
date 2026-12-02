@@ -56,9 +56,13 @@ Diagram gallery: [`gallery.html`](gallery.html) — saare 41 concept visuals ek 
   - Ek command: `./asli/start.sh` (Linux/WSL, sudo nahi; pehli baar ~240 MB download). Phir `http://127.0.0.1:8791/#asli` kholo.
   - `asli/bridge.js` app serve karta hai aur app ke terminal ke `aws ...` commands asli AWS CLI se emulator par chalata hai
     (shell nahi, sirf `aws`, files sirf lab folder mein, koi call asli AWS tak nahi). Ctrl+C = emulator band, saara data saaf.
-  - 5 labs (ShopKaro): 🔮 Zehreela order (pehle socho, phir chalao), 🧨 Invoice nahi bana (asli chaos, 2 round),
+  - 10 labs (ShopKaro): 🔮 Zehreela order (pehle socho, phir chalao), 🧨 Invoice nahi bana (asli chaos, 2 round),
     🏗️ Double charge (khud pipeline banao, phir 40 orders ka load), 💻 Ek kharab order, poora batch? (apna Lambda code),
-    🌍 Mumbai down (do emulators = do regions; ek band karke backup se Singapore chalu, RPO/RTO).
+    🌍 Mumbai down (do emulators = do regions; ek band karke backup se Singapore chalu, RPO/RTO),
+    🔁 Order event kho gaya (EventBridge pattern + archive replay), 🧾 Payment saga (Step Functions Retry/Catch),
+    🔔 Raat 2 baje kaun jagayega? (CloudWatch alarm → SNS pager), 🔐 AccessDenied (IAM: index ARN, explicit Deny),
+    🗝️ Key band, checkout band (KMS key deletion se bachao).
+  - Moto wale docker-labs 17, 19 aur 36 bhi AWS Emulator par chalte hain: `LAB_BACKEND=emulator` (har lab ke README mein fark ki table).
   - Naya lab: `data-asli-<id>.js` + `asli/labs/<id>.cjs` (format `data-asli-labs.js` ke header mein); `node validate-asli.js`.
 
 - **Bhoolne ka ilaaj (retention system):**

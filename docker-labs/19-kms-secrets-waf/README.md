@@ -12,6 +12,26 @@ python -I 19-kms-secrets-waf/lab.py
 
 `lab.py` pehle padho. Script apna thodi der ka `127.0.0.1` Moto server start karta hai. Har SDK client saaf banaya endpoint, dummy keys aur lab ki apni config use karta hai; role profiles/session tokens/instance metadata band hain. Shared 4566 server, asli AWS aur `~/.aws` ko chhoota nahi jaata. Script asli operations aur assertions print karta hai; output mein credentials sirf `TEST_ONLY` naam ke fixtures hain. Kabhi asli secret input mat do.
 
+### AWS Emulator par chalao (AWS jaisa behaviour)
+
+```bash
+LAB_BACKEND=emulator python -I 19-kms-secrets-waf/lab.py
+```
+
+Pehle ek baar project root se `./asli/start.sh --check` chalao. Woh AWS ka official Emulator bina sudo install karta hai. Script apna emulator naye port par HTTPS ke saath chalata hai. Uska HOME `.lab/emu-home` mein rehta hai, telemetry band rehti hai, aur script khatam hote hi emulator band ho jaata hai.
+
+Moto aur AWS Emulator mein fark (dono par chala kar dekha):
+
+| Kya check hua | Moto | AWS Emulator (asli AWS jaisa) |
+|---|---|---|
+| Disabled key se Decrypt | maan leta hai | `DisabledException` |
+| Label move ke baad default `GetSecretValue` | purana version | naya `AWSCURRENT` version |
+| Bina rotation Lambda ke `RotateSecret` | `RotationEnabled=true` aur nakli naya version | mana karta hai (`InvalidRequestException`; AWS docs mein is case ka code likha nahi, isliye lab sirf "mana hua" check karti hai) |
+| GuardDuty sample findings | 404 | sample finding list hota hai |
+| Purana WAF `LockToken` | `WAFOptimisticLockException` | `WAFOptimisticLockException` |
+
+Emulator par pehle chaar ab **check** hain. Moto par woh pehle jaise "GAP" line print karte hain. WAF wala check dono par chalta hai, kyunki dono AWS jaisa jawab dete hain. GuardDuty ka sample finding sirf sample hai, asli threat detection nahi.
+
 ## ex1 — chhota KMS payload, phir asli envelope encryption
 
 CreateKey → CreateAlias → EnableKeyRotation(180 days) → GetKeyRotationStatus. Moto 5.2.4 ne yeh diya:
@@ -78,6 +98,7 @@ Apna two-AZ internal ALB banao (sirf metadata). Regional web ACL ka default Allo
 ```text
 PASS 13 actual Regional ALB association metadata
 STALE_WAF_TOKEN WAFOptimisticLockException
+PASS 14 AWS contract: stale WAF LockToken refused (no lost update)
 ```
 
 👉 Listener, HTTP traffic, SQLi/bot/rate enforcement, propagation ya false-positive result ka koi daava nahi. Asli WAF rates ko set ki 60/120/300/600s windows par andaaze se ginta hai, exact request quota laagu nahi karta. COUNT sirf dekhta hai; BLOCK rokta hai. Bikhre, kam-rate bots ke liye extra signals/controls chahiye. CloudFront ACLs us-east-1 mein CLOUDFRONT scope use karte hain; yeh lab REGIONAL ALB metadata use karti hai.
@@ -87,10 +108,10 @@ STALE_WAF_TOKEN WAFOptimisticLockException
 CreateDetector/GetDetector ENABLED deta hai. Aaj ke Moto mein CreateSampleFindings aur ListFindings ke endpoints 404 dete hain:
 
 ```text
-PASS 14 GuardDuty detector enabled metadata
+PASS 15 GuardDuty detector enabled metadata
 GUARDDUTY_SAMPLE_GAP 404
 GUARDDUTY_LIST_FINDINGS_GAP 404 no live threat detection claimed
-BEHAVIOR CHECKS 14
+BEHAVIOR CHECKS 15
 ```
 
 👉 App ke findings saaf taur par pehle se daale training fixtures hain. Basic GuardDuty log analysis aur optional Runtime Monitoring/doosre protection plans ka setup aur billing alag hai; Runtime Monitoring ek security agent use karta hai. Detector ka metadata plan coverage ya roka hua incident prove nahi karta.
@@ -100,7 +121,7 @@ BEHAVIOR CHECKS 14
 Aakhir mein sirf run ka apna detector, WAF association/ACL, ALB/subnets/VPC, parameters, secrets aur bucket objects/bucket delete hote hain. Key alias delete hota hai aur apni KMS key 7 din mein delete hone ke liye schedule hoti hai; AWS par KMS key turant delete nahi ho sakti. Cleanup bachi state check karta hai, phir apna phenkne layak server/listener band karta hai:
 
 ```text
-PASS 15 owned resources removed; KMS key scheduled7days
+PASS 16 owned resources removed; KMS key scheduled7days
 OWNED MOTO STOPPED / LISTENER CLOSED
 ```
 

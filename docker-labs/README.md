@@ -24,6 +24,19 @@ cd aws-gurukul/docker-labs
 ./start-moto.sh iam        # sirf IAM labs ke liye — policies sach mein check hoti hain, port 4567
 ```
 
+### Moto ki jagah AWS ka official Emulator (labs 17, 19, 36)
+
+Labs 17, 19 aur 36 apna server khud chalati hain. `LAB_BACKEND=emulator` lagao toh Moto ki jagah AWS ka official
+[AWS Emulator](https://docs.aws.amazon.com/emulator/) chalta hai. Jahan Moto asli AWS se alag chalta hai (jaise queue policy,
+FIFO dedup, disabled KMS key, replay window), wahan emulator AWS jaisa jawab deta hai, aur lab use check karti hai.
+
+```bash
+../asli/start.sh --check                                   # ek baar: emulator install (sudo nahi)
+LAB_BACKEND=emulator .venv/bin/python -I 17-sqs-sns-fanout-dlq/lab.py
+```
+
+Har lab ke README mein "Moto vs AWS Emulator" table hai. Common code: `aws_backend.py`.
+
 ## 2. Terminal ko emulator ki taraf point karo (har naye terminal mein)
 
 ```bash
@@ -61,9 +74,9 @@ App mein jis level ka "🐳 Real lab" stage aata hai, woh isi folder ka naam bat
 | [14-lambda-handler-config](14-lambda-handler-config/README.md) | ⚡ Lambda / API Gateway | host par asli SVG derivatives, version/idempotency/partial failures; asli config CLI; Docker/PC ki kami imaandari se likhi |
 | [15-dynamodb-access-patterns](15-dynamodb-access-patterns/README.md) | 📊 DynamoDB | 1,000 items ka migration aur poore attributes ka comparison, GSI/PITR/TTL, conditional duplicate, atomic checkout/rollback; scoped cleanup |
 | [16-cache-aside](16-cache-aside/README.md) | ⚡ Caching | host par asli cache/origin counts, TTL/invalidation/race/coalescing; alag Moto cache/DAX metadata ki limits; Docker follow-up check nahi hua |
-| [17-sqs-sns-fanout-dlq](17-sqs-sns-fanout-dlq/README.md) | 📨 SQS/SNS | apne thodi der ke Moto par fan-out/body filters, har consumer ke durable intents, asli poison DLQ aur FIFO group ka rukna; policy/dedup ki kamiyan pakdi gayi |
+| [17-sqs-sns-fanout-dlq](17-sqs-sns-fanout-dlq/README.md) | 📨 SQS/SNS | apne thodi der ke Moto par fan-out/body filters, har consumer ke durable intents, asli poison DLQ aur FIFO group ka rukna; policy/dedup ki kamiyan pakdi gayi · `LAB_BACKEND=emulator` se AWS Emulator par |
 | [18-eventbridge-stepfunctions](18-eventbridge-stepfunctions/README.md) | 🔔 Events | asli Classic→SQS pattern routing, Scheduler/Lambda policy metadata, SFN ki nakli history ki limit; host par DynamoDB TEST saga/crash recovery |
-| [19-kms-secrets-waf](19-kms-secrets-waf/README.md) | 🛡️ Security | host par asli AES-GCM envelope/tamper checks, secret stages, KMS/SSM/WAF/GuardDuty metadata aur runtime ki saaf kamiyan |
+| [19-kms-secrets-waf](19-kms-secrets-waf/README.md) | 🛡️ Security | host par asli AES-GCM envelope/tamper checks, secret stages, KMS/SSM/WAF/GuardDuty metadata aur runtime ki saaf kamiyan · `LAB_BACKEND=emulator` se AWS Emulator par |
 | [20-mahasale-terraform](20-mahasale-terraform/README.md) | 🏆 Mahasale boss | 18 apne Terraform objects, dikhta OAC drift, SDK Query alarm metadata/haath se SNS channel, ASG/RDS/Lambda config, network-mana 10,000 TEST intents ka 1 vs 5 worker scenario; storefront/runtime/asli email nahi |
 | [21-wellarch-risk-scan](21-wellarch-risk-scan/README.md) | 🏛️ Well-Architected | 3 contracts wala scoped scanner, DB HA/backups, review kiya Query 5xx alarm, trail policy/management logging metadata aur bacha TEST saboot; Moto ki delivery/history ki kamiyan saaf, apna cleanup |
 | [22-org-scp-guardrails](22-org-scp-guardrails/README.md) | 🏢 Organizations | virtual org/accounts/nested OUs/default SCP attachments/Config delegation/member STS identity; asli mana kiya bucket dikhata hai ki Moto SCP laagu nahi karta; scoped membership/resource cleanup |
@@ -80,7 +93,7 @@ App mein jis level ka "🐳 Real lab" stage aata hai, woh isi folder ka naam bat
 | [33-compute-breakeven](33-compute-breakeven/README.md) | 🖥️ Architect · Compute | Moto par Lambda aur ECS config, laptop par ek hi photo ke pixels aur monthly bill ka crossover |
 | [34-polyglot-data](34-polyglot-data/README.md) | 🗄️ Architect · Datastore | 384 posts par Query aur filtered Scan, consumed units, S3 export aur Aurora cluster readback |
 | [35-fifo-ordering-fanout](35-fifo-ordering-fanout/README.md) | 📨 Architect · Messaging | Do FIFO queues par photo edits, retry ki dedup aur Kinesis ke do readers ka replay |
-| [36-event-bus-replay](36-event-bus-replay/README.md) | 🔔 Architect · EventBridge | Classic rules, queue par transformed JSON, archive replay aur SQS Pipe ki settings |
+| [36-event-bus-replay](36-event-bus-replay/README.md) | 🔔 Architect · EventBridge | Classic rules, queue par transformed JSON, archive replay aur SQS Pipe ki settings · `LAB_BACKEND=emulator` se AWS Emulator par |
 | [37-log-pipeline-firehose](37-log-pipeline-firehose/README.md) | 🔍 Architect · Log ETL | Logs se Firehose aur S3 ka gzip, filter probe, host par do JSON docs aur OpenSearch domain readback |
 | [38-edge-entry-points](38-edge-entry-points/README.md) | 🌍 Architect · Edge | CloudFront ke do routes, private ALB listener, S3 aur WAF ka readback |
 | [39-nat-vs-endpoint-bill](39-nat-vs-endpoint-bill/README.md) | 💰 Architect · Hidden costs | Do private tables, S3 prefix aur default NAT ke raaste ka kharcha |

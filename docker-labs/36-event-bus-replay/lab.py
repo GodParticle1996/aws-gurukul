@@ -1,11 +1,11 @@
-"""Check Classic bus delivery, archive replay and Pipes on an owned loopback Moto server."""
+"""Check Classic bus delivery, archive replay and Pipes on an owned loopback Moto server (or LAB_BACKEND=emulator)."""
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
 from pathlib import Path
-import socket
+import sys
 import tempfile
 from time import monotonic, sleep
 
@@ -22,8 +22,8 @@ for key in list(os.environ):
 os.environ.update(AWS_CONFIG_FILE=str(RUN / "config"), AWS_SHARED_CREDENTIALS_FILE=str(RUN / "credentials"),
                   AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test", AWS_DEFAULT_REGION="us-east-1",
                   AWS_MAX_ATTEMPTS="1", AWS_EC2_METADATA_DISABLED="true", NO_PROXY="localhost,127.0.0.1")
-import boto3
-from moto.server import ThreadedMotoServer
+sys.path.insert(0, str(HERE.parent))
+from aws_backend import start_backend
 
 logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
 
@@ -40,9 +40,11 @@ def check(ok, message):
     say("PASS " + message)
 
 
-def main(endpoint):
+def main(bk):
+    EMU = bk.emulator
+
     def client(service):
-        return boto3.client(service, endpoint_url=endpoint)
+        return bk.client(service, "us-east-1")
 
     ev, sqs, pipes, iam, sfn = map(client, ["events", "sqs", "pipes", "iam", "stepfunctions"])
     now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -55,6 +57,7 @@ def main(endpoint):
                  "InputTemplate": '{"uploadId":"<upload>","tier":"<tier>"}'}
 
     def drain(url):
+        bk.settle(3)  # emulator: EventBridge -> SQS delivery async hai
         rows = []
         for _ in range(10):
             page = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, WaitTimeSeconds=1)
@@ -107,12 +110,12 @@ def main(endpoint):
             detail = {"uploadId": upload, "tier": tier}
             event = {"version":"0", "id":"11111111-1111-4111-8111-111111111111",
                      "source":"pixshare.app", "detail-type":"PhotoUploaded", "account":"123456789012",
-                     "time":time.isoformat(), "region":"us-east-1", "resources":[], "detail":detail}
+                     "time":time.strftime("%Y-%m-%dT%H:%M:%SZ"), "region":"us-east-1", "resources":[], "detail":detail}
             result = ev.test_event_pattern(EventPattern=json.dumps(premium), Event=json.dumps(event))
             results.append(result.get("Result"))
             entries.append({"Source":event["source"], "DetailType":event["detail-type"], "Detail":json.dumps(detail),
                             "EventBusName":bus, "Time":time})
-        if results == [None] * 3:
+        if results == [None] * 3 and not EMU:
             say("GAP TestEventPattern ne teen calls mein Result field nahi diya.")
         else:
             check(results == [True, False, True], "TestEventPattern ne premium aur basic alag kiye.")
@@ -126,14 +129,21 @@ def main(endpoint):
         replay = "fix-review"
         ev.start_replay(ReplayName=replay, EventSourceArn=archive_arn, EventStartTime=now-timedelta(minutes=21),
                         EventEndTime=now-timedelta(minutes=18), Destination={"Arn":bus_arn, "FilterArns":[review_rule]})
-        state = ev.describe_replay(ReplayName=replay)
+        for _ in range(120 if EMU else 1):
+            state = ev.describe_replay(ReplayName=replay)
+            if state["State"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                break
+            sleep(.5)
         check(state["State"] == "COMPLETED" and state["Destination"]["FilterArns"] == [review_rule],
               "Replay COMPLETED hua. Saved destination mein sirf premium rule hai.")
         replayed, other = drain(review[0]), drain(audit[0])
         ids = sorted(e.get("detail", e)["uploadId"] for e in replayed)
         assert "p7" in ids
         say("READBACK replay review=" + str(ids) + " audit=" + str(sorted(e["detail"]["uploadId"] for e in other)))
-        if ids != ["p7"] or other or replayed != [{"uploadId":"p7","tier":"premium"}]:
+        if EMU:
+            check(ids == ["p7"] and not other and replayed == [{"uploadId":"p7","tier":"premium"}],
+                  "AWS contract: replay sirf window ka p7, sirf FilterArns wale rule ko, transformer ke saath. (Asli AWS mein archive tak event aane mein ~10 minute lag sakte hain; emulator turant dikhata hai.)")
+        elif ids != ["p7"] or other or replayed != [{"uploadId":"p7","tier":"premium"}]:
             say("GAP Replay mein chuni window ke bahar IDs: " + str([i for i in ids if i != "p7"]) +
                 ". Audit copies: " + str(len(other)) + ". Review par poore envelopes: " + str(sum("detail" in e for e in replayed)) + ".")
         else:
@@ -165,6 +175,17 @@ def main(endpoint):
                           SourceParameters=source_params("detail"),TargetParameters=target_params)
         clean.callback(pipes.delete_pipe, Name=pipe)
         assert pipes.describe_pipe(Name=pipe)["SourceParameters"] == source_params("detail")
+
+        def settled_pipe():
+            # AWS jaisa: CREATING/UPDATING ke dauran update_pipe ConflictException deta hai.
+            for _ in range(120):
+                cfg = pipes.describe_pipe(Name=pipe)
+                if cfg["CurrentState"] not in ("CREATING", "UPDATING", "STARTING"):
+                    return cfg
+                sleep(.5)
+            raise AssertionError("Pipe ruka hi nahi: " + cfg["CurrentState"])
+
+        say("READBACK Pipe create ke baad " + settled_pipe()["CurrentState"])
         pipes.update_pipe(Name=pipe, RoleArn=pipe_role, SourceParameters=source_params("body"), TargetParameters=target_params)
         cfg = pipes.describe_pipe(Name=pipe)
         check((cfg["Source"], cfg["Target"], cfg["RoleArn"], cfg["SourceParameters"],cfg["TargetParameters"]) ==
@@ -176,7 +197,7 @@ def main(endpoint):
             sleep(.2)
         say("READBACK Pipe CurrentState=" + cfg["CurrentState"])
         sqs.send_message(QueueUrl=inbox[0], MessageBody=json.dumps({"tier":"premium","uploadId":"p10"}))
-        for _ in range(6):
+        for _ in range(40 if EMU else 6):
             runs = sfn.list_executions(stateMachineArn=machine)["executions"]
             if runs:
                 break
@@ -186,26 +207,26 @@ def main(endpoint):
             assert json.loads(payload[0]["body"])["uploadId"] == "p10"
             say("PASS Pipe ke target execution mein p10 mila.")
         else:
+            if EMU:
+                raise AssertionError("AWS Emulator par Pipe ne workflow chalana tha.")
             assert drain(inbox[0]) == [{"tier":"premium","uploadId":"p10"}]
             say("GAP Pipe readback mila. Poll ke dauran execution zero tha aur p10 source queue mein mila.")
-    remaining = {"customBuses":len([b for b in ev.list_event_buses()["EventBuses"] if b["Name"] != "default"]),
-                 "archives":len(ev.list_archives()["Archives"]), "queues":len(sqs.list_queues().get("QueueUrls",[])),
-                 "pipes":len(pipes.list_pipes()["Pipes"]), "machines":len(sfn.list_state_machines()["stateMachines"]),
-                 "pixRoles":len([r for r in iam.list_roles()["Roles"] if r["RoleName"].startswith("pix-")])}
+    for _ in range(40 if EMU else 1):
+        # Emulator (AWS jaisa): delete ke baad state machine kuch der DELETING mein list hoti hai.
+        remaining = {"customBuses":len([b for b in ev.list_event_buses()["EventBuses"] if b["Name"] != "default"]),
+                     "archives":len(ev.list_archives()["Archives"]), "queues":len(sqs.list_queues().get("QueueUrls",[])),
+                     "pipes":len(pipes.list_pipes()["Pipes"]), "machines":len(sfn.list_state_machines()["stateMachines"]),
+                     "pixRoles":len([r for r in iam.list_roles()["Roles"] if r["RoleName"].startswith("pix-")])}
+        if not any(remaining.values()):
+            break
+        sleep(.5)
     check(not any(remaining.values()), "CLEANUP READBACK " + json.dumps(remaining))
     say("READBACK Replay history " + ev.describe_replay(ReplayName=replay)["State"] + ". Replay delete ki API nahi hai.")
 
-with socket.socket() as preflight:
-    preflight.bind(("127.0.0.1", 0))
-server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
-server.start()
-host, port = server.get_host_and_port()
+bk = start_backend(RUN)
 try:
-    endpoint = f"http://{host}:{port}"
-    os.environ["AWS_ENDPOINT_URL"] = endpoint
-    say("OWNED MOTO " + endpoint)
-    main(endpoint)
+    os.environ["AWS_ENDPOINT_URL"] = bk.endpoint
+    say("OWNED " + bk.label + " " + bk.endpoint)
+    main(bk)
 finally:
-    server.stop()
-    with socket.socket() as probe:
-        check(probe.connect_ex((host, port)) != 0, "OWNED MOTO STOPPED / LISTENER CLOSED")
+    say("PASS " + bk.stop())

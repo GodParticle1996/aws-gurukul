@@ -13,6 +13,24 @@ cd 17-sqs-sns-fanout-dlq
 
 Pehle se bana Moto 5.2.4/boto3/awscli venv use hota hai. Script apna `ThreadedMotoServer` loopback 127.0.0.1 par OS ke diye port par start karta hai. Har CLI/SDK call wahi saaf endpoint, test/test keys, ap-south-1 aur lab ki apni `.lab/credentials`/`.lab/config` use karti hai. Profiles/session token unset; metadata band. Shared 4566 start/reset karne ki zaroorat nahi. Script sirf run ke prefix wale fixtures banata hai aur `finally` mein apna server band karta hai. Docker, asli AWS ya bahar ki email service use nahi hoti.
 
+### AWS Emulator par chalao (AWS jaisa behaviour)
+
+```bash
+LAB_BACKEND=emulator ../.venv/bin/python -I lab.py
+```
+
+Pehle ek baar project root se `./asli/start.sh --check` chalao. Woh AWS ka official Emulator bina sudo install karta hai. Script apna emulator naye port par chalata hai, HTTPS ke saath. Uska HOME `.lab/emu-home` mein rehta hai, isliye tumhara `~/.aws` nahi chhoota jaata. Telemetry band rehti hai, aur script khatam hote hi emulator band ho jaata hai.
+
+Moto aur AWS Emulator mein fark (dono par chala kar dekha):
+
+| Kya check hua | Moto | AWS Emulator (asli AWS jaisa) |
+|---|---|---|
+| Queue policy ke bina SNS → SQS | message pahunch gaya `[1,1]` | message nahi pahuncha `[0,0]` |
+| FIFO: delete ke baad wahi dedup ID | dobara aa gaya | 5 minute tak ruka |
+| FIFO topic: wahi dedup ID do baar publish | Standard queue ko 2 copies | sirf 1 copy |
+
+Emulator par yeh teeno ab **check** hain, sirf note nahi. Moto par woh pehle jaise "MOTO GAP" line print karte hain.
+
 ## ex1 — policy bug ko emulator se alag pehchano
 
 `lab.py` ek Standard topic, do Standard queues, ek DLQ aur raw subscriptions banata hai. Pehla publish jaan-boojh kar **bina queue policy** ke hai. Pakda output:
@@ -78,7 +96,7 @@ Beech mein ruka run aakhri lines chhod sakta hai. Naya alag process chalane ke l
 
 ## Limits aur production mein aage ka kaam
 
-Moto ka policy enforcement aur delete ke baad dedup, upar ke capture jaise alag hain. AWS latency, retry ka time, fair scheduling, quotas, encryption enforcement, cross-account IAM, Lambda invocation, bahar ki email ya production FIFO/SNS dedup ka sahi hona nahi naapa gaya. Local receive ka order ek fixture hai, Standard-queue ke order ki guarantee nahi. App ka simulator achhe diagnostics ke liye purani/expired receipts ko strictly reject karta hai; asli DeleteMessage purani receipt par 200 de sakta hai bina message delete kiye. Hamesha latest receipt use karo aur durable effects check karo. Model mein queue-attribute ke badlav turant hote hain; AWS mein zyaadatar settings ko 60 second tak aur retention ko 15 minute tak lag sakte hain. Filter updates local mein turant lagte hain; AWS mein 15 minute tak lag sakte hain.
+Moto ka policy enforcement aur delete ke baad dedup, upar ke capture jaise alag hain. AWS Emulator par yeh dono AWS jaise chalte hain (upar ki table). AWS latency, retry ka time, fair scheduling, quotas, encryption enforcement, cross-account IAM, Lambda invocation, bahar ki email ya production FIFO/SNS dedup ka sahi hona nahi naapa gaya. Local receive ka order ek fixture hai, Standard-queue ke order ki guarantee nahi. App ka simulator achhe diagnostics ke liye purani/expired receipts ko strictly reject karta hai; asli DeleteMessage purani receipt par 200 de sakta hai bina message delete kiye. Hamesha latest receipt use karo aur durable effects check karo. Model mein queue-attribute ke badlav turant hote hain; AWS mein zyaadatar settings ko 60 second tak aur retention ko 15 minute tak lag sakte hain. Filter updates local mein turant lagte hain; AWS mein 15 minute tak lag sakte hain.
 
 Asli SQS ke defaults 1 MiB messages allow karte hain. SNS ka default 256 KiB ab topic ke `MaximumMessageSize` se supported endpoint configs ke liye 1 MiB tak badhaya ja sakta hai; endpoint/subscription ki rokein check karo. Bade payloads ke liye S3 claim-check aksar behtar hai. Body filters par scan hue bytes ka bill lagta hai; attribute filtering free hai. SNS/SQS payload chunks, retries, polls, KMS aur transfer asli bill par asar daalte hain.
 
